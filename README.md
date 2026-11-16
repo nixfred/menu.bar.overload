@@ -113,10 +113,13 @@ systemd user unit (`menubar-overload.service`) that re-links the plugin and
 re-selects it if either was lost, so the carousel is there after every
 reboot.
 
-The bar is a clone of Omarchy's `omarchy.bar` engine as it stands in
-`~/.config/omarchy/plugins/pi.bar` (the "Locked Bar": fixed to the top edge,
-no transparency toggle, no drag-to-move gestures, no wheel-to-volume on the
-microphone). Everything else in this repo is the carousel.
+The bar is a clone of Omarchy's `omarchy.bar` engine, cut from Omarchy
+4.5.0-3 (the "Locked Bar": no transparency or glassy background, no
+drag-to-move or double-click gestures on empty bar space, no wheel-to-volume
+on the microphone). Everything else in this repo is the carousel, the pinned
+zones and `bar.screenScale`. The carousel runs on a bar along the top or
+bottom edge; a vertical bar and a bar on a notched screen show the stock flat
+sections.
 
 ## Known limit: widgets that need their own service
 
@@ -135,12 +138,12 @@ another third-party plugin's live service object." The bar has no way to lift
 that from the plugin side, because the lookup is refused in the shell, before
 it reaches `Bar.qml` (read in Omarchy 4.5.0-3).
 
-Widgets that read no other plugin's service are not hit by that limit. One
-more thing to know: this bar is a clone from before Omarchy 4's per-plugin bar
-API. The stock bar hands each third-party widget its own `pluginBarApi`
-object as `bar`; this bar hands every widget the whole bar object. A widget
-written against that API may behave differently here. This has been read in
-the code, not tested with a third-party widget.
+Widgets that read no other plugin's service are not hit by that limit. As of
+0.10 this bar is cut from Omarchy 4.5.0-3, so it hands each third-party
+widget its own `pluginBarApi` object as `bar`, exactly as the stock bar does
+(first-party widgets still get the whole bar). That port was done by reading
+the code; it has not been tried with a third-party widget on a live shell yet
+(see docs/PORT-REPORT-4.5.0.html for the list of things to try).
 
 What you can do:
 

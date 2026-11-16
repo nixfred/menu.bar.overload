@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MenuBar Overload: port to Omarchy 4.5.0-3</title>
+<style>
+:root{--bg:#0f1115;--fg:#d8dce3;--dim:#8b93a1;--card:#171a21;--line:#2a2f3a;--acc:#6cc4ff;--ok:#6fdc8c;--warn:#ffcf5c;--bad:#ff7b72}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,sans-serif;padding:24px 16px}
+main{max-width:1000px;margin:auto}h1{font-size:26px;margin:0 0 4px}h2{font-size:19px;margin:34px 0 8px;color:var(--acc);border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+table{width:100%;border-collapse:collapse;margin:8px 0;font-size:14px}th,td{border:1px solid var(--line);padding:6px 8px;vertical-align:top;text-align:left}th{background:var(--card)}
+code,pre{font-family:ui-monospace,monospace;font-size:13px}code{background:var(--card);padding:1px 4px;border-radius:3px}pre{background:var(--card);border:1px solid var(--line);padding:10px;overflow:auto;border-radius:6px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.dim{color:var(--dim)}
+details{background:var(--card);border:1px solid var(--line);border-radius:6px;margin:8px 0;padding:6px 10px}summary{cursor:pointer;font-weight:600}
+li{margin:3px 0}
+</style></head><body><main>
+
+<h1>MenuBar Overload: port onto Omarchy 4.5.0-3</h1>
+<p class="dim">Branch <code>rebase-4.5.0</code> (not pushed, not deployed). Plugin version 0.9.0 &rarr; 0.10.0. Backlog item <code>mbo-bar-api-rebase-q1</code>. Done in a throwaway box with no Qt or Quickshell runtime: <b class="warn">nothing here has been run as a shell.</b> QML was checked by parsing (<code>qmlformat</code>, <code>qmllint</code>) and by reading.</p>
+
+<script type="application/json" id="state">
+{"branch":"rebase-4.5.0","base":"omarchy 4.5.0-3","from":"4.0.2","version":"0.10.0","tests":{"bar-model":"20 pass 0 fail","install":"12 passed 0 failed"},
+ "cmp_loop":"20 of 20 comparable files identical to 4.5.0 stock; Dictation.qml kept (no 4.5.0 file)",
+ "ported":["Bar.qml","BarModel.js","widgets/Microphone.qml","manifest.json"],
+ "now_plain_stock":["widgets/ActiveWindow.qml","widgets/Tray.qml"],
+ "live_test_needed":true}
+</script>
+
+<h2>1. Verification (run in the box, from the project folder)</h2>
+<pre>$ bun test tests/bar-model.test.js
+ 20 pass
+ 0 fail
+Ran 20 tests across 1 file.
+
+$ bash tests/install.test.sh
+ok    local checkout is linked ... ok    the copy matches the checkout
+12 passed, 0 failed</pre>
+<p>Test changes: the one test that built its input with <code>pinTrayToInner</code> (gone upstream) now uses a plain reordered list; four new tests cover <code>zoneRows</code>, <code>setEntryPinned</code> and <code>moveEntryZoned</code>.</p>
+<p><b>Byte-identity loop</b> (every clone file that was byte-identical to 4.0.2 stock, compared with 4.5.0 stock in the result): <span class="ok">20 OK, 0 FAIL</span>, 1 skipped (<code>indicators/Dictation.qml</code>: upstream deleted it in 4.5.0, so there is nothing to compare; kept, see section 4).</p>
+<pre>for f in $(cat identical.list); do cmp -s nixfred.menubar-overload/$f .upstream-ref/4.5.0/shell/plugins/bar/$f &amp;&amp; echo OK $f || echo FAIL $f; done</pre>
+<p>Audit check: I count <b>21</b> files identical to 4.0.2 (not 13) and <b>6</b> that differ: <code>Bar.qml</code>, <code>BarModel.js</code>, <code>manifest.json</code>, <code>widgets/Microphone.qml</code>, <code>widgets/ActiveWindow.qml</code>, <code>widgets/Tray.qml</code>. Of those, ActiveWindow and Tray differed only by <code>Commons.Color</code> qualification, which 4.5.0 stock now has, so they are plain stock again. New in 4.5.0: <code>README.md</code>, <code>indicators/RemoteSession.qml</code>, <code>indicators/PasswordlessSudo.qml</code> (added verbatim). Shared modules: every <code>Util.*</code>, <code>Style.*</code>, <code>Border.*</code>, <code>Commons.Color.*</code> name the new Bar.qml uses was checked to exist in 4.5.0.</p>
+<p><b>Syntax:</b> <code>qmlformat</code> parses the new Bar.qml. <code>qmllint</code> output is dominated by the missing Quickshell imports; its warning categories match stock 4.5.0's (the one <code>id declarations</code> warning is in stock too). That proves syntax, not behaviour.</p>
+
+<h2>2. Method</h2>
+<p>Three-way merge per file would not do for <code>Bar.qml</code>: <code>git merge-file</code> left 23 conflicts, because 4.5.0 rewrote widget hosting (a per-surface <code>WidgetPool</code> holding one keyed widget each, keyed rows, drag spacers, tray drawer section, centerBegin/centerEnd). So <code>Bar.qml</code> starts from the stock 4.5.0 file and Fred's delta (33 hunks of diff 4.0.2&rarr;clone, read in full) is re-applied feature by feature. Because it starts from 4.5.0, the per-plugin bar API (<code>pluginBarApiFor</code>, <code>bindPluginBarApi</code>, click-target and popout bookkeeping, <code>PluginBarApi.qml</code>) comes along unchanged. <code>BarModel.js</code> and <code>Microphone.qml</code> merged three-way.</p>
+
+<h2>3. Customized files</h2>
+
+<h3>widgets/Microphone.qml</h3>
+<p><b>Fred's change:</b> no wheel-to-volume on the mic. <b>Ported:</b> kept; the 4.5.0 <code>onWheelMoved</code> handler (which now also has a <code>viaWpctl</code> path) is not added. Nothing dropped.</p>
+
+<h3>widgets/ActiveWindow.qml, widgets/Tray.qml</h3>
+<p><b>Fred's change:</b> <code>import qs.Commons as Commons</code> and <code>Commons.Color</code> (the Qt 6.12 palette fix). <b>Ported:</b> 4.5.0 stock already contains it; result is byte-identical to stock. Nothing dropped.</p>
+
+<h3>manifest.json</h3>
+<p>Id, kinds, <code>omarchy.clonedFrom: omarchy.bar</code> kept; version 0.10.0.</p>
+
+<h3>BarModel.js</h3>
+<ul>
+<li><b>Fred's carousel block</b> (ring math, <code>ringView</code>, entry references, <code>pinKind</code>, <code>setEntryPinned</code>) inserted into the 4.5.0 file and exported. Unchanged except <code>setEntryPinned</code> no longer turns a bare id string into an object when there is nothing to pin or clear.</li>
+<li><b>Added:</b> <code>zoneRows</code> (4.5.0's spacer rows, over a subset of a section's keys) and <code>moveEntryZoned</code> (4.5.0's <code>moveEntry</code> plus the zone the entry lands in). Equivalence of <code>zoneRows</code> with <code>sectionRows</code> is tested.</li>
+<li><b>Gone because upstream removed them:</b> <code>pinTrayToInner</code>, <code>entryIndex</code>, <code>entriesBefore/After</code>, <code>inlineSettingsDelta</code>. <b>Now unused by Bar.qml but kept and tested:</b> <code>entryRef</code>, <code>indexOfRef</code>, <code>moveEntryByRef</code>, <code>entryOccurrence</code> (4.5.0 keys widgets by <code>layoutWidgets</code> instead).</li>
+</ul>
+
+<h3>Bar.qml: Fred's changes, one by one</h3>
+<table>
+<tr><th>Fred's change</th><th>How it was ported</th><th>Dropped / changed</th></tr>
+<tr><td>Non-<code>required</code> injected properties; <code>Commons.Color</code></td><td>Taken from 4.5.0, which made the same changes.</td><td>Hunk dropped (upstream has it).</td></tr>
+<tr><td>Carousel state, wheel, hold, drift-home timer, summon timer, <code>menubar-overload</code> IPC (<code>scroll</code>, <code>home</code>, <code>hold</code>, <code>status</code>)</td><td>Copied into root. Zone helpers are now key based (<code>zoneOf</code>, <code>zoneKeys</code>, <code>zoneIndices</code>) because slots no longer have region indices.</td><td><code>splitIndices</code>, <code>pickEntries</code>, <code>regionIndex</code> removed.</td></tr>
+<tr><td>Three zones a side (corner / strip / inner), wells, glow, edge hints</td><td>Horizontal bar: per side a pinned <code>ModuleList</code>, a <code>ScrollDeck</code>, an inner <code>ModuleList</code>, wells, glow and hints, all over the stock widget pool (a pin change hands the live widget to another list; nothing rebuilds). <code>ScrollDeck</code> takes its rows as 4.5.0 lists do, keyed, with drag spacers.</td><td>Vertical bar and notched screens (<code>centerBesideRight</code>) use the stock flat sections. The old clone drew the vertical bar with the horizontal-only strip code.</td></tr>
+<tr><td>Deck budget from the room the center leaves (<code>contentLeft/Right</code>)</td><td>New <code>contentStart/contentEnd</code> on <code>CenterSections</code>, measured from centerBegin / box / centerEnd.</td><td>Renamed.</td></tr>
+<tr><td>Stretch widgets shrink first, then hold width</td><td><code>minimumWidth</code>, <code>blockStretch</code>, <code>stripScrolling</code> on the slot; the <code>stretch:false</code> override moved to <code>WidgetHost.moduleSettings</code> (that is where settings are built now). List minimum is <code>implicitWidth &minus; &Sigma;slack</code>.</td><td></td></tr>
+<tr><td>Dock magnify and tilt, eased reported widths</td><td>Same transforms and behaviors on <code>ModuleSlot</code>.</td><td></td></tr>
+<tr><td>Wheel on a widget scrolls an overflowing strip (Ctrl reaches the widget); a click holds the strip; empty bar space scrolls the side it is beside</td><td>Same, in <code>modulePointer</code> and <code>CenterGestureArea</code>.</td><td></td></tr>
+<tr><td>Locked bar: no drag-to-move or double-click on empty space</td><td><code>acceptedButtons: Qt.NoButton</code> on <code>CenterGestureArea</code>. The stock bar-move code stays in the file, unreachable.</td><td></td></tr>
+<tr><td>Locked bar: opacity invariant</td><td><code>applyBarConfig</code> forces opaque.</td><td><b>Decision:</b> 4.5.0 adds a <code>glassy</code> look; I lock that out too and no longer call <code>omarchy-bar sync-glass</code>.</td></tr>
+<tr><td>Position honoured (c71d282)</td><td>4.5.0 honours it natively; comment kept.</td><td></td></tr>
+<tr><td><code>bar.screenScale</code> (6336074)</td><td><code>screenScaleFor</code>; <code>thicknessFor</code> scales <code>barSize</code> then applies the notch floor; content <code>Loader</code> laid out at 1/scale and drawn scaled; tooltip placed from mapped corners.</td><td>The margins and <code>implicitHeight</code> hunks are gone: 4.5.0's <code>thickness</code>, <code>parkDistance</code> and strip mask already follow <code>thicknessFor</code>.</td></tr>
+<tr><td>Zone change forces a rebuild; <code>applySettingsDelta</code></td><td>Not needed.</td><td>4.5.0 removed <code>inlineSettingsDelta</code>; widgets keep their instance across a zone change.</td></tr>
+<tr><td>Hotkey panels count and summon only widgets on screen; summon scrolls an off-strip widget into view first</td><td>Ported into <code>panelNavigationSlots</code>, <code>summonBarWidget</code>, <code>hideBarWidget</code>.</td><td>Fred's <code>findPanelWidget</code> had no <code>shown</code> test in the clone; none added.</td></tr>
+<tr><td>Drops: only visible slots; wells for empty zones; zone from the neighbour; entries addressed by reference</td><td>Candidates filtered on <code>shown</code>; wells added as candidates; the zone travels with the drag room (<code>roomFor</code>) and is written with the move (<code>moveEntryZoned</code>). Rooms are filed per zone (<code>roomPlaceKey</code>), so a spacer opens in the right list.</td><td>Reference-based <code>dropBarModuleAtTarget</code> and the old <code>moveModuleInConfig</code> family are gone (4.5.0 replaced them). <b>Behaviour change:</b> see 5.4.</td></tr>
+</table>
+
+<h2>4. Dropped, and why</h2>
+<ul>
+<li><code>indicators/Dictation.qml</code> <b>kept</b>: byte-identical to 4.0.2 stock, but 4.5.0 removed it and its default indicator list no longer names it. Kept only so a <code>shell.json</code> that lists "Dictation" cannot break. Delete it once vic's config is checked.</li>
+<li>Reference-based drop code, <code>regionIndex</code>, <code>splitIndices</code>: replaced by 4.5.0's keys.</li>
+<li>Fred's own left/centre/right drop-zone clamp: see 5.4.</li>
+<li>Glassy background: see above.</li>
+</ul>
+
+<h2>5. Places I am unsure about</h2>
+<ol>
+<li><b>No runtime.</b> Every QML behaviour below is reasoned, not run.</li>
+<li><b>Delegates in an absolutely positioned deck.</b> <code>ScrollDeck</code> uses <code>ScriptModel</code> + <code>DelegateChooser</code> and reads each row's place from a key map (not <code>index</code>) to avoid depending on <code>index</code> through a chooser. Whether <code>required property var modelData</code> binds the same way there as inside a <code>GridLayout</code> is the first thing to confirm.</li>
+<li><b>Binding loops.</b> Deck budget &rarr; inner list width &rarr; <code>blockStretch</code> &rarr; deck overflow. I argued it is stable (list minimum is the sum of minimums whether or not stretch is blocked) but did not run it.</li>
+<li><b>Drop in the gap beside the center.</b> 4.5.0 sends a drop nearer the center box than any strip widget to <code>centerBegin</code>/<code>centerEnd</code>. Fred's e19333c made it land in the left/right section. I kept 4.5.0's rule because those sections exist for this. If the old rule is wanted it is a small clamp in <code>moduleDropAtScene</code>.</li>
+<li><b>Empty zone</b> shows its well only, no spacer room (both would draw).</li>
+<li><b>Notch and vertical</b> run flat. The right strip's room on a notched screen depends on the center sections that hang off it; I did not try to make that converge.</li>
+<li><b>screenScale</b> with the 4.5.0 full-screen surface: the strip mask, indicator-peek edge and drag removal distance all follow <code>thickness</code> and the loader's own coordinates; confirm clicks line up on a scaled screen. Drop candidates still use unscaled widths (as before).</li>
+<li><b>shell.qml patch on vic</b> (serviceFor trusts this bar): not in this repo and not visible to me. <code>Bar.qml</code> calls <code>shell.pluginShellForId</code> and <code>pluginShellForBarEntry</code> exactly as stock 4.5.0 does, so the contract is unchanged on our side, but check that the patch still applies to 4.5.0-3's <code>shell.qml</code>, where those functions sit in different places.</li>
+<li><code>CenterGestureArea</code>: relies on a button-less <code>MouseArea</code> still receiving the wheel (Qt documents this; the old clone did the same).</li>
+<li>The plugin directory now carries stock's <code>README.md</code>. Harmless to the loader as far as I can tell.</li>
+</ol>
+
+<h2>6. Needs a live test on vic</h2>
+<ol>
+<li>Shell starts with this bar selected; read the shell log for any <code>Bar.qml</code> error before anything else.</li>
+<li>Layout draws: corners, strips, inner zones, center sections, tray drawer.</li>
+<li>Overflow a strip: wheel, trackpad, magnify and tilt, edge chevrons and clicks, hold, drift home, <code>menubar-overload status|scroll|home|hold</code>.</li>
+<li>Drag: within a strip while scrolled; strip to corner and back (pin / unpin); to an empty zone's well; across to the other side, the center box, centerBegin, the tray drawer; back to its own place; off the bar (poof). Check the spacer opens in the zone you are over.</li>
+<li><code>menubar-overload pin &lt;id&gt; outer|inner|off</code> moves the live widget without a rebuild.</li>
+<li>Burn Bar / Beatdeck: shrink before scrolling, hold width while scrolling, fill again when flat.</li>
+<li>Hotkey for a widget scrolled out of view: strip scrolls, then the panel opens in place; panel tab order skips hidden widgets.</li>
+<li><code>bar.screenScale</code> on the C49RG9x at 0.8: thickness, tooltips, hover peek, click alignment.</li>
+<li>A real third-party bar widget (and one needing a service, with the shell patch): tooltips, click targets, popouts, <code>layoutConfig</code> via its own <code>bar</code>.</li>
+<li><code>position: left</code>: flat sections, no errors.</li>
+<li>Locked behaviour: press-and-hold and double-click on empty space do nothing; a glassy or transparent <code>bar.background</code> stays opaque; the mic wheel does nothing.</li>
+<li>Indicators: RemoteSession and PasswordlessSudo appear when relevant; "Dictation" in a custom indicator list.</li>
+<li>Two monitors: a deck per monitor, scroll distance shared.</li>
+<li>Idle CPU with a ring running.</li>
+</ol>
+
+<h2>7. Not done, on purpose</h2>
+<p>No push, no deploy, nothing installed on vic. <code>backlog.md</code> not edited; the item stays open until vic's live test passes. <code>.upstream-ref/</code> and <code>nixfred.menubar-overload/seed/</code> untouched and not added.</p>
+</main></body></html>

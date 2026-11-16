@@ -1,6 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 — rebased onto Omarchy 4.5.0-3 (on branch rebase-4.5.0, not yet tried on a live shell)
+
+- The bar is now cut from Omarchy 4.5.0-3 instead of 4.0.2. Every file that was
+  an untouched stock copy is now byte-for-byte the 4.5.0 file. Bar.qml,
+  BarModel.js and Microphone.qml carried edits and were ported; the only edit
+  in ActiveWindow.qml and Tray.qml (naming the palette `Commons.Color`) is in
+  stock 4.5.0, so those two are plain stock now. See docs/PORT-REPORT-4.5.0.html.
+- Third-party widgets get their own per-plugin bar API (`pluginBarApiFor`),
+  as on the stock bar. This answers the "no per-plugin bar API" caveat of issue
+  #1 (untested on a live shell); the service limit in that issue is unchanged.
+- New in 4.5.0 and picked up: center / centerBegin / centerEnd sections, the
+  tray drawer section, widgets that keep their instance when moved, spacers
+  that open room while a widget is dragged, the notch-aware layout, and the
+  RemoteSession and PasswordlessSudo indicators.
+- The carousel, the pinned zones and `bar.screenScale` are kept. Each side is
+  now three lists over the stock widget pool (corner, strip, inner), so a pin
+  change moves the live widget between lists instead of rebuilding it.
+- A drag opens room inside a zone the way it does in the stock sections.
+- On a vertical bar, and on a bar whose center sections were moved beside the
+  right section for a display notch, both sides show the stock flat sections.
+- Locked bar kept: always opaque, no gestures on empty bar space.
+- `BarModel.zoneRows` and `BarModel.moveEntryZoned` added; the entry-reference
+  helpers stay (tested) but the bar no longer calls them. `pinTrayToInner` is
+  gone with the upstream function it mirrored.
+
+### Carried from Unreleased (already on main)
 
 - Documented the one thing this bar cannot do: widgets that look up another
   plugin's service with `bar.shell.serviceFor()` get `null` under any

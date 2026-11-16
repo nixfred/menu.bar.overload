@@ -98,11 +98,12 @@ test("entry references count same-id occurrences", () => {
   assert.equal(M.indexOfRef(list, { id: "zzz", occurrence: 0 }), -1)
 })
 
-test("references survive tray pinning", () => {
+test("references survive a reordered view of the same entries", () => {
+  // 4.0 relocated the tray (pinTrayToInner) and a live index stopped being a
+  // config index; any view that keeps same-id entries in order keeps refs good.
   const S = e("omarchy.spacer")
   const raw = [e("x"), e("omarchy.tray"), S, e("y"), S]
-  const live = M.pinTrayToInner(raw, "right")
-  assert.equal(live[0].id, "omarchy.tray")
+  const live = [raw[1], raw[0], raw[2], raw[3], raw[4]]
   const ref = M.entryRef(live, live.findIndex(x => x.id === "y"))
   assert.equal(M.indexOfRef(raw, ref), 3)
   assert.equal(M.indexOfRef(raw, M.entryRef(live, 4)), 4)
@@ -185,4 +186,65 @@ test("visibility flags follow the repacked, scaled bounds", () => {
   // the first slot is pushed left by the spread and must not claim to be fully shown
   const left = v.x[0] + 5 - 5 * v.s[0]
   assert.equal(v.shown[0], left >= -0.5)
+})
+
+test("zoneRows without indices is exactly sectionRows", () => {
+  const keys = ["a", "b", "c"]
+  for (const places of [[], [0], [3], [1, 2], [0, 3]])
+    assert.deepEqual(M.zoneRows(keys, [], places, {}), M.sectionRows(keys, places, {}))
+})
+
+test("zoneRows opens a gap in the zone that holds the section index", () => {
+  // A zone holding section entries 1 and 4: gaps at 0, 2 and 3 fall before its
+  // second key, gap 5 after it, and gap 0 before its first.
+  const rows = M.zoneRows(["x", "y"], [1, 4], [0, 2, 3, 5], {})
+  assert.deepEqual(rows.map(r => r.key), ["room:0", "x", "room:2", "room:3", "y", "room:5"])
+  assert.deepEqual(rows.filter(r => r.kind === "spacer").map(r => r.place), [0, 2, 3, 5])
+  // Rows are the same objects while they stay shown.
+  const memo = {}
+  const first = M.zoneRows(["x", "y"], [1, 4], [2], memo)
+  const again = M.zoneRows(["x", "y"], [1, 4], [2], memo)
+  assert.equal(first[1], again[1])
+  assert.equal(first[0], again[0])
+  // An empty zone with a gap shows just the room.
+  assert.deepEqual(M.zoneRows([], [], [3], {}).map(r => r.key), ["room:3"])
+})
+
+test("setEntryPinned leaves a bare id alone when there is nothing to pin or clear", () => {
+  const l = { left: ["omarchy.clock", e("omarchy.audio")] }
+  assert.equal(M.setEntryPinned(l, "left", 0, ""), false)
+  assert.equal(l.left[0], "omarchy.clock")
+  assert.equal(M.setEntryPinned(l, "left", 0, "outer"), true)
+  assert.deepEqual(l.left[0], { id: "omarchy.clock", zone: "outer" })
+  assert.equal(M.setEntryPinned(l, "left", 0, ""), true)
+  assert.deepEqual(l.left[0], { id: "omarchy.clock" })
+})
+
+test("moveEntryZoned moves, pins and unpins in one write", () => {
+  const cfg = () => ({ bar: { layout: { left: [e("a"), e("b", { zone: "inner" }), e("c")], right: [e("r")] } } })
+  const idsOf = l => l.map(x => (typeof x === "string" ? x : x.id))
+  const norm = x => x
+  // Section indexes as the bar draws them; to.index -1 is the end of the section.
+  let c = cfg()
+  assert.equal(M.moveEntryZoned(c, { from: { region: "left", index: 0, id: "a" }, to: { region: "right", index: -1 } }, norm, "outer"), true)
+  assert.deepEqual(idsOf(c.bar.layout.left), ["b", "c"])
+  assert.deepEqual(c.bar.layout.right[1], { id: "a", zone: "outer" })
+  // Dropped back into the strip, the zone is cleared.
+  c = cfg()
+  assert.equal(M.moveEntryZoned(c, { from: { region: "left", index: 1, id: "b" }, to: { region: "left", index: 0 } }, norm, ""), true)
+  assert.deepEqual(idsOf(c.bar.layout.left), ["b", "a", "c"])
+  assert.equal(M.pinKind(c.bar.layout.left[0]), "")
+  // Same place, other zone: the order stays and the zone changes.
+  c = cfg()
+  assert.equal(M.moveEntryZoned(c, { from: { region: "left", index: 0, id: "a" }, to: { region: "left", index: 0 } }, norm, "inner"), true)
+  assert.deepEqual(idsOf(c.bar.layout.left), ["a", "b", "c"])
+  assert.equal(M.pinKind(c.bar.layout.left[0]), "inner")
+  // Same place, same zone: nothing to write.
+  c = cfg()
+  assert.equal(M.moveEntryZoned(c, { from: { region: "left", index: 0, id: "a" }, to: { region: "left", index: 0 } }, norm, ""), false)
+  assert.equal(c.bar.layout.left[0].id, "a")
+  // A stale id leaves the config alone.
+  c = cfg()
+  assert.equal(M.moveEntryZoned(c, { from: { region: "left", index: 0, id: "zzz" }, to: { region: "right", index: -1 } }, norm, "outer"), false)
+  assert.deepEqual(c, cfg())
 })
