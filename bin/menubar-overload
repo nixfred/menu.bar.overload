@@ -22,7 +22,7 @@
 #   menubar-overload set magnify <factor>     dock magnification, 0.35 = 35% bigger (0 = off)
 #   menubar-overload set radius <px>          reach of the magnification (default 84)
 #   menubar-overload set tilt <degrees>       3D tilt at the edge of the reach (default 16)
-#   menubar-overload set edge-hints on|off    the fading edges and chevrons (default on)
+#   menubar-overload set edge-hints on|off    the edge chevrons (default on)
 #   menubar-overload screen-scale             list the per-screen bar scales
 #   menubar-overload screen-scale <screen> <factor|off>
 #                                             draw the bar smaller or larger on one screen only:
@@ -61,7 +61,14 @@ write_config() {
 cmd_status() {
   local json; json=$(ipc status)
   jq -r '
-    def side($n): .[$n] | "\($n): " + (if .overflowing then "\(.hidden) hidden, " + (if .home then "home" else "scrolled \(.offset)px" end) + (if .held then " (held)" else "" end) else "everything fits, dormant" end) + "  [\(.total)px in \(.viewport)px]" + (if (.pinned.outer|length) > 0 then "  corner: \(.pinned.outer|join(", "))" else "" end) + (if (.pinned.inner|length) > 0 then "  inner: \(.pinned.inner|join(", "))" else "" end);
+    def side($n): .[$n] | "\($n): "
+      + (if .overflowing then "\(.hidden) hidden, " + (if .home then "home" else "scrolled \(.offset)px" end)
+         + (if .held then " (held)" else "" end) else "everything fits, dormant" end)
+      + "  [\(.total)px in \(.viewport)px]"
+      + (if .released > 0 then "  \(.released) pins temporarily on strip" else "" end)
+      + (if (.pinned.outer|length) > 0 then "  corner: \(.pinned.outer|join(", "))" else "" end)
+      + (if (.pinned.inner|length) > 0 then "  inner: \(.pinned.inner|join(", "))" else "" end);
+    "MenuBar Overload \(.version // "unknown version")",
     side("left"), side("right"),
     "wheel \(if .wheel then "on" else "off" end)\(if .invertWheel then " (inverted)" else "" end) · step \(.step)px · animation \(.animation)ms · return \(if .returnAfter > 0 then "\(.returnAfter)s" else "never" end) · magnify \(.magnify) over \(.radius)px, tilt \(.tilt)° · edge hints \(if .edgeHints then "on" else "off" end)"
   ' <<<"$json"
@@ -131,7 +138,9 @@ case $cmd in
     side_ok "$side" || die "usage: menubar-overload scroll left|right [PX]"
     [[ -z $px ]] && px=$(ipc status | jq '.step')
     [[ $px =~ ^-?[0-9]+$ ]] || die "PX must be a whole number"
-    echo "scrolled $side to $(ipc scroll "$side" "$px")px" ;;
+    offset=$(ipc scroll "$side" "$px")
+    [[ $offset =~ ^-?[0-9]+$ ]] || die "no scroll position returned by the bar"
+    echo "scrolled $side to ${offset}px" ;;
   home)
     side=${1:-all}
     [[ $side == all ]] || side_ok "$side" || die "usage: menubar-overload home [left|right]"
@@ -139,6 +148,7 @@ case $cmd in
   hold)
     side=${1:-}; value=${2:-on}
     side_ok "$side" || die "usage: menubar-overload hold left|right on|off"
+    case $value in on|true|1|off|false|0) ;; *) die "expected on or off" ;; esac
     ipc hold "$side" "$value"; echo ;;
   pin)
     id=${1:-}; value=${2:-outer}

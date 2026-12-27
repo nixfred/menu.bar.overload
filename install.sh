@@ -17,6 +17,9 @@ plugins="$HOME/.config/omarchy/plugins"
 config="$HOME/.config/omarchy/shell.json"
 id=nixfred.menubar-overload
 mode=${1:-}
+usage() { echo "usage: install.sh [--use|--boot|--ensure]" >&2; exit 2; }
+(( $# <= 1 )) || usage
+case $mode in ""|--use|--boot|--ensure) ;; *) usage ;; esac
 quiet=0; [[ $mode == --ensure ]] && quiet=1
 say() { (( quiet )) || echo "$*"; }
 
@@ -30,6 +33,12 @@ on_network_fs() {
   return 1
 }
 
+# Copy only the plugin, even when this checkout contains local test fixtures.
+copy_plugin() {
+  mkdir "$1"
+  cp -a "$here/$id"/{Bar.qml,BarModel.js,README.md,manifest.json,indicators,widgets} "$1/"
+}
+
 mkdir -p "$plugins"
 target="$plugins/$id"
 if [[ -L "$target" ]]; then
@@ -37,20 +46,26 @@ if [[ -L "$target" ]]; then
 elif [[ -d "$target" && -f "$target/manifest.json" ]]; then
   # An installed copy. The login-time safety net leaves it alone; any other
   # run refreshes it from this checkout when the two differ.
-  if [[ $mode != --ensure ]] && ! diff -rq "$here/$id" "$target" >/dev/null 2>&1; then
-    new="$target.new.$$"; old="$target.old.$$"
-    cp -a "$here/$id" "$new"
-    mv "$target" "$old"
-    mv "$new" "$target"
-    rm -rf "$old"
-    say "refreshed the copy at $target"
+  if [[ $mode != --ensure ]] && ! diff -rq -x seed "$here/$id" "$target" >/dev/null; then
+    backups="${XDG_STATE_HOME:-$HOME/.local/state}/menubar-overload"
+    mkdir -p "$backups"
+    old=$(mktemp -d "$backups/previous.XXXXXXXX")
+    new="$target.new.$$"
+    copy_plugin "$new"
+    mv "$target" "$old/"
+    if ! mv "$new" "$target"; then
+      mv "$old/$id" "$target"
+      echo "could not refresh $target" >&2
+      exit 1
+    fi
+    say "refreshed the copy at $target (previous copy in $old)"
   else
     say "using the installed copy at $target"
   fi
 elif [[ -e "$target" ]]; then
   echo "refusing: $target exists and is neither a symlink nor a plugin directory" >&2; exit 1
 elif on_network_fs; then
-  cp -a "$here/$id" "$target"
+  copy_plugin "$target"
   say "copied to $target (this checkout is on a network filesystem)"
 else
   ln -s "$here/$id" "$target"
@@ -127,5 +142,4 @@ UNIT
     systemctl --user enable menubar-overload.service >/dev/null 2>&1
     say "installed menubar-overload.service (runs at login; enabled)"
     systemctl --user start menubar-overload.service && say "safety net ran once now: ok" ;;
-  *) echo "usage: install.sh [--use|--boot|--ensure]" >&2; exit 2 ;;
 esac

@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.10.0 — rebased onto Omarchy 4.5.0-3 (on branch rebase-4.5.0, not yet tried on a live shell)
+## 0.11.0 - 2026-12-26
+
+- Fixed startup on shells with different IPC, screen remapping and widget APIs.
+- Left and right strips use measured widths. Crowded pins temporarily move
+  onto the strip, then return to their saved positions when room allows.
+- Wide widgets can be reached with a wheel or arrow. Single oversized widgets
+  pan to each end. Arrow buttons have their own space outside the widget list.
+- Newly added widgets come into view. Existing widgets keep their state during
+  display resizing. Drag targets account for scale and temporary pin placement.
+- Status shows the bar version and temporary pin counts. Disabled bars report
+  scroll failures. The installer saves prior copies and rejects invalid options.
+
+## 0.10.0 - Omarchy 4.5.0-3 port
 
 - The bar is now cut from Omarchy 4.5.0-3 instead of 4.0.2. Every file that was
   an untouched stock copy is now byte-for-byte the 4.5.0 file. Bar.qml,

@@ -15,18 +15,21 @@ into carousels:
 
 ![Seven zones: corner, strip, inner, center, inner, strip, corner](docs/images/zones.svg)
 
-The left and right sections become strips that scroll inside the room the
-center section leaves. A strip whose widgets fit is laid out exactly as
-before and stays dormant. One that overflows becomes a ring: every widget
-stays mounted, so timers, IPC handlers and services keep running, and the
-ones that do not fit sit past the edge of a clipped viewport until you scroll
-them in. The center never scrolls.
+Put as many widgets as you need on the left or right. There is no fixed
+widget count. Each side scrolls only when it runs out of room. Offscreen
+widgets stay mounted, so their timers and controls keep working. Adding a
+widget brings it into view unless you've held the strip in place.
+
+The center stays fixed and has to fit on the screen. An empty center lets
+the busier side use space the other side leaves free.
 
 ### Scroll it
 
 Mouse wheel or a two-finger trackpad swipe anywhere over a strip. Wheel down
 or swipe right moves the widgets right to left; wheel up or swipe left brings
-them back. The motion eases, and the ring loops forever in both directions.
+them back. Short steps keep wide widgets in reach. When one widget is too
+wide for a seamless loop, you can pan to either end and wrap on the next
+notch. This also works for a single oversized widget.
 
 ![The ring and the viewport](docs/images/ring.svg)
 
@@ -47,9 +50,8 @@ apart so they never overlap.
 
 ### It tells you there is more
 
-The edges of a scrolling strip fade under a wash of bar colour and a chevron
-breathes at each end. Click a chevron to scroll a notch, right-click it to go
-home.
+Each arrow has its own space beside the widgets. Click it to scroll one
+notch or right-click to go home. The arrows disappear when everything fits.
 
 ![A scrolling strip: fade and chevron at its inner edge](docs/images/left-scrolling-2x.png)
 
@@ -58,13 +60,18 @@ home.
 A scrolled strip drifts back home after six idle seconds. Click any widget
 on it and it stays where you left it until you scroll again.
 
-### Pin what should never move
+### Give widgets a preferred position
 
 Each side has two pinned zones, off the carousel. The **corner** holds the
 launcher and workspaces on the far left, the bell, power and control center
 on the far right. The **inner** zone sits beside the center, left of the
 system indicators and the clock; Burn Bar and Beatdeck live there and
 stretch into the free room exactly as they do on the stock bar.
+
+If the pins would crowd out the entire strip, the innermost ones ride
+the carousel temporarily. Corner widgets keep priority. The bar restores
+the pins as room returns without writing to your settings. The status
+command reports how many pins are riding each strip.
 
 ![Corner pins on the right: control center, display, power, bell stay put](docs/images/corner-pins-right-2x.png)
 
@@ -82,10 +89,9 @@ the center by accident.
 
 ### It is kind to widgets that change size
 
-Stretch widgets (Burn Bar, Beatdeck) shrink to make room before a strip
-starts scrolling, and hold their configured width while it scrolls instead
-of chasing a moving edge. A widget that grows is given its room at once; one
-that shrinks eases, so the strip flows rather than jumps.
+The bar measures the mounted widgets after each group of changes. Stretch
+widgets such as Burn Bar and Beatdeck use their configured width while the
+strip scrolls, so the space they occupy stays steady.
 
 Hotkey-summoned panels (`omarchy-shell shell summon <id>`) scroll their
 widget into view first.
@@ -98,13 +104,13 @@ git clone https://github.com/nixfred/menu.bar.overload ~/Projects/menu.bar.overl
 ```
 
 `install.sh` symlinks `nixfred.menubar-overload` into
-`~/.config/omarchy/plugins/` and, with `--use`, makes it the active bar. To go
-back: `omarchy bar use pi.bar` (or `omarchy bar reset` for the stock one).
+`~/.config/omarchy/plugins/` and, with `--use`, makes it the active bar.
 
 If the checkout is on a network filesystem (NFS, SMB, sshfs), `install.sh`
 copies the plugin instead of linking it, so the bar does not depend on the
 share being reachable at login. Run `install.sh` again to refresh that copy
-after a `git pull`.
+after a `git pull`. Refreshing saves the previous copy under
+`${XDG_STATE_HOME:-$HOME/.local/state}/menubar-overload/`.
 
 There is no daemon to run: the bar lives inside `omarchy-shell`, which
 Hyprland starts at login, and the shell loads whichever bar `shell.json`
@@ -113,13 +119,21 @@ systemd user unit (`menubar-overload.service`) that re-links the plugin and
 re-selects it if either was lost, so the carousel is there after every
 reboot.
 
+To switch back, disable the login unit if you installed it with `--boot`,
+then select the built-in bar. Your widget layout stays in place.
+
+```bash
+systemctl --user disable menubar-overload.service  # only after --boot
+omarchy bar use omarchy.bar
+```
+
 The bar is a clone of Omarchy's `omarchy.bar` engine, cut from Omarchy
 4.5.0-3 (the "Locked Bar": no transparency or glassy background, no
 drag-to-move or double-click gestures on empty bar space, no wheel-to-volume
 on the microphone). Everything else in this repo is the carousel, the pinned
 zones and `bar.screenScale`. The carousel runs on a bar along the top or
-bottom edge; a vertical bar and a bar on a notched screen show the stock flat
-sections.
+bottom edge. Vertical bars and layouts where a display notch moves the
+center beside the right section use the stock flat sections.
 
 ## Known limit: widgets that need their own service
 
@@ -141,16 +155,15 @@ it reaches `Bar.qml` (read in Omarchy 4.5.0-3).
 Widgets that read no other plugin's service are not hit by that limit. As of
 0.10 this bar is cut from Omarchy 4.5.0-3, so it hands each third-party
 widget its own `pluginBarApi` object as `bar`, exactly as the stock bar does
-(first-party widgets still get the whole bar). That port was done by reading
-the code; it has not been tried with a third-party widget on a live shell yet
-(see docs/PORT-REPORT-4.5.0.html for the list of things to try).
+(first-party widgets still get the whole bar). In 0.11, the Test Drive
+starter widget received clicks and kept its state through layout and
+resolution changes in an isolated Quickshell session.
 
 What you can do:
 
 - Use the stock bar while you need such a widget: `omarchy bar use
   omarchy.bar`. `omarchy bar use nixfred.menubar-overload` brings the
-  carousel back. (Back up `shell.json` first. A reporter's layout survived the switch;
-  that has not been re-tested here.)
+  carousel back. Back up `shell.json` before switching.
 - Or carry a local patch to the shell that trusts this one bar for service
   lookup (the scoped-shell `_serviceLookup` in `shell.qml` is where the
   refusal lives; not tried here). That is a change to a file Omarchy owns, so it has to be
@@ -180,7 +193,7 @@ menubar-overload set return <seconds>     drift home after N idle seconds (6, 0 
 menubar-overload set magnify <factor>     dock magnification (0.35, 0 = off)
 menubar-overload set radius <px>          reach of the magnification (84)
 menubar-overload set tilt <degrees>       3D tilt at the edge of the reach (16)
-menubar-overload set edge-hints on|off    fading edges and chevrons
+menubar-overload set edge-hints on|off    edge arrows
 ```
 
 The raw IPC surface, for keybindings:
@@ -240,15 +253,12 @@ by arithmetic, always outside the viewport. Magnified widgets are re-packed
 outward from the one nearest the pointer at their scaled widths, which is
 what keeps them from overlapping.
 
-The strip judges whether it must scroll on a budget that assumes its stretch
-widgets at their minimum, so they shrink before it scrolls; while it scrolls
-they are told not to stretch.
-
-Drag and drop addresses entries as `{id, occurrence}` references rather than
-names, so layouts with repeated ids (spacers) stay unambiguous.
+The layout model assigns each instance a stable key, including repeated
+widgets such as spacers. Each zone retains the original section indexes
+for drag and drop even while the visible pins change.
 
 Bar plugin code is not hot-reloaded by the shell the way widget plugins are;
 after editing `Bar.qml` run `omarchy restart shell`.
 
-Tests for the pure layout model: `node --test tests/`. The pre-release bug
-check by Codex, and what was done about it, is in `docs/reviews/`.
+Run `node --test tests/` for layout and navigation, then
+`bash tests/install.test.sh` for the installer and disabled IPC behavior.

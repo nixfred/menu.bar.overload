@@ -42,6 +42,8 @@ Item {
   // killing the entire shell. Hidden panels stay mapped but park off-screen
   // without an exclusion zone; updated by the FileView watcher further down.
   property bool barHidden: false
+  readonly property bool sessionLocked: !!(root.shell && root.shell.sessionLocked)
+  function motion(ms) { return typeof Style.duration === "function" ? Style.duration(ms) : ms }
   property string home: Quickshell.env("HOME")
   property string stateHome: home + "/.local/state"
   property string omarchyConfigDir: home + "/.config/omarchy"
@@ -71,7 +73,6 @@ Item {
   // by this name through their bar API.
   property bool centerSectionRevealHeld: false
   property bool centerHoverRevealSuppressed: false
-  property int barConfigSerial: 0
   property string position: "top"
   // Resolves through fontconfig at paint time (Style.font.family defaults
   // to "monospace"), so changing the system font (via `omarchy-font-set`)
@@ -91,9 +92,9 @@ Item {
 
   // A theme change cross-fades the bar's colors. Cycling the background
   // between opaque, glassy and clear jumps, text color included.
-  Behavior on barForeground { enabled: root.foregroundAnimationEnabled; ColorAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic } }
-  Behavior on background { ColorAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic } }
-  Behavior on urgent { ColorAnimation { duration: Style.duration(250); easing.type: Easing.OutCubic } }
+  Behavior on barForeground { enabled: root.foregroundAnimationEnabled; ColorAnimation { duration: root.motion(250); easing.type: Easing.OutCubic } }
+  Behavior on background { ColorAnimation { duration: root.motion(250); easing.type: Easing.OutCubic } }
+  Behavior on urgent { ColorAnimation { duration: root.motion(250); easing.type: Easing.OutCubic } }
   property var tooltipTarget: null
   property var pendingTooltipTarget: null
   property string tooltipText: ""
@@ -256,9 +257,10 @@ Item {
   readonly property real tilt: carouselConfig.tilt === undefined ? 16 : Math.max(0, Number(carouselConfig.tilt) || 0)
   readonly property bool edgeHints: carouselConfig.edgeHints !== false
   readonly property int carouselGap: Style.space(8)
-  readonly property int fitTolerance: Style.space(5)
   readonly property int loopGap: Style.space(14)
-  readonly property int edgeHintWidth: Style.space(26)
+  readonly property int edgeHintWidth: Style.space(16)
+  readonly property string version: "0.11.0"
+  property int pointerCount: 0
   property var pendingSummon: null
 
   function isScrollingRegion(region) { return region === "left" || region === "right" }
@@ -273,26 +275,9 @@ Item {
   // outer|inner` flags one, and so does dropping it into a zone. (`pinned`
   // is not used: the tray keeps its pinned icon ids under that key.)
   function pinKind(entry) { return BarModel.pinKind(entry) }
-  function isPinnedEntry(entry) { return pinKind(entry) !== "" }
 
   // The zone of a widget by its key (layoutWidgets), "outer", "inner" or "".
   function zoneOf(key) { return pinKind(layoutWidgets.entries[key]) }
-
-  // The keys of one zone of a section, in section order, and where each sits
-  // in the section (the list of a zone is a subset of the section's keys).
-  function zoneKeys(region, kind) {
-    var keys = layoutWidgets.sections[region] || []
-    var out = []
-    for (var i = 0; i < keys.length; i++) if (zoneOf(keys[i]) === kind) out.push(keys[i])
-    return out
-  }
-
-  function zoneIndices(region, kind) {
-    var keys = layoutWidgets.sections[region] || []
-    var out = []
-    for (var i = 0; i < keys.length; i++) if (zoneOf(keys[i]) === kind) out.push(i)
-    return out
-  }
 
   // The widget ids pinned in each zone of a section, for the IPC status.
   function pinnedIdsFor(region) {
@@ -342,9 +327,9 @@ Item {
       var deck = decks[i]
       if (!deck || deck.region !== region || !deck.built) continue
       if (window && sameWindow(targetWindow(deck), window)) return deck
-      if (!fallback) fallback = deck
+      if (!fallback || (!fallback.overflowing && deck.overflowing)) fallback = deck
     }
-    return fallback
+    return window ? null : fallback
   }
 
   function setDelta(region, value, byUser) {
@@ -363,7 +348,23 @@ Item {
     return true
   }
 
-  function scrollBy(region, pixels) { return setDelta(region, deltaOf(region) + (Number(pixels) || 0), true) }
+  function scrollBy(region, pixels, sourceDeck) {
+    var deck = sourceDeck || deckFor(region)
+    if (!deck || !deck.overflowing || !isFinite(pixels) || !pixels) return false
+    var next = deltaOf(region) + pixels
+    if (deck.panning)
+      next = BarModel.panOffset(deck.targetOffset, pixels, deck.total - deck.viewport) - deck.homeOffset
+    return setDelta(region, next, true)
+  }
+
+  // Clear stale state only once the last overflowing screen has settled.
+  function resetFlatStrips() {
+    for (var region of ["left", "right"]) {
+      var deck = deckFor(region)
+      if ((!deck || !deck.overflowing) && (deltaOf(region) || isHeld(region)))
+        scrollHome(region, true)
+    }
+  }
 
   function isHome(region) {
     var deck = deckFor(region)
@@ -394,7 +395,7 @@ Item {
   // swipe left moves them back. Touchpads report pixel deltas and scroll by
   // exactly that; a mouse wheel notch scrolls `scrollStep` pixels.
   function scrollWheel(region, wheel, sourceDeck) {
-    if (!wheelScrolling || !isScrollingRegion(region)) return false
+    if (!wheelScrolling || !isScrollingRegion(region) || (wheel.modifiers & Qt.ControlModifier)) return false
     var deck = sourceDeck || deckFor(region)
     if (!deck || !deck.overflowing) return false
     var pixels = 0
@@ -406,7 +407,7 @@ Item {
     }
     if (invertWheel) pixels = -pixels
     if (pixels === 0) return true
-    scrollBy(region, pixels)
+    scrollBy(region, deck.stepFor(pixels), deck)
     return true
   }
 
@@ -419,7 +420,7 @@ Item {
   }
 
   function carouselStatus() {
-    var out = {}
+    var out = { version: version }
     var regions = ["left", "right"]
     for (var i = 0; i < regions.length; i++) {
       var region = regions[i]
@@ -430,6 +431,7 @@ Item {
         home: isHome(region),
         held: isHeld(region),
         hidden: deck ? deck.hiddenCount : 0,
+        released: deck ? deck.released : 0,
         pinned: pinnedIdsFor(region),
         viewport: deck ? Math.round(deck.viewport) : 0,
         total: deck ? Math.round(deck.total) : 0
@@ -454,7 +456,7 @@ Item {
     repeat: true
     running: root.returnAfter > 0
     onTriggered: {
-      if (root.barHovered || root.barDragSource || root.activePopout) return
+      if (root.pointerCount > 0 || root.barDragSource || root.activePopout) return
       var now = Date.now()
       var regions = ["left", "right"]
       for (var i = 0; i < regions.length; i++) {
@@ -532,10 +534,19 @@ Item {
     api.barSize = Qt.binding(function() { return root.barSize })
     api.transparent = Qt.binding(function() { return root.transparent })
     api.foregroundAnimationEnabled = Qt.binding(function() { return root.foregroundAnimationEnabled })
-    api.centerSectionRevealHeld = Qt.binding(function() { return root.centerSectionRevealHeld })
-    api._centerHoverRevealSuppressed = Qt.binding(function() { return root.centerHoverRevealSuppressed })
-    api.traySectionDragActive = Qt.binding(function() { return root.traySectionDragActive })
-    api.traySectionPopoutOpen = Qt.binding(function() { return root.traySectionPopoutOpen })
+    // Bind only capabilities advertised by the running shell. The peek API
+    // disappeared in 4.6, and older shells predate tray sections and cards.
+    if ("barHidden" in api) api.barHidden = Qt.binding(function() { return root.barHidden })
+    if ("sessionLocked" in api) api.sessionLocked = Qt.binding(function() { return root.sessionLocked })
+    if ("centerSectionRevealHeld" in api) api.centerSectionRevealHeld = Qt.binding(function() { return root.centerSectionRevealHeld })
+    if ("_centerHoverRevealSuppressed" in api) {
+      api._centerHoverRevealSuppressed = Qt.binding(function() { return root.centerHoverRevealSuppressed })
+      api._setCenterHoverRevealSuppressed = function(value) { root.setCenterHoverRevealSuppressed(value) }
+    }
+    if ("traySectionDragActive" in api) api.traySectionDragActive = Qt.binding(function() { return root.traySectionDragActive })
+    if ("traySectionPopoutOpen" in api) api.traySectionPopoutOpen = Qt.binding(function() { return root.traySectionPopoutOpen })
+    if ("_notePopoutCard" in api) api._notePopoutCard = function(card) { root.notePopoutCard(card) }
+    if ("_popoutCardFor" in api) api._popoutCardFor = function(owner) { return root.popoutCardFor(owner) }
     root.syncPluginBarApiObjects(api)
   }
 
@@ -670,17 +681,12 @@ Item {
       _requestPopout: function(owner) { root.requestPluginPopout(key, owner) },
       _releasePopout: function(owner) { root.releasePluginPopout(key, owner) },
       _switchPanelFrom: function(owner, direction) { return root.switchPanelFrom(owner, direction) },
-      _notePopoutCard: function(card) { root.notePopoutCard(card) },
-      _popoutCardFor: function(owner) { return root.popoutCardFor(owner) },
       _targetBelongsToWindow: function(target, window) { return root.targetBelongsToWindow(target, window) },
       _moduleWidgets: function(requestedId) {
         return String(requestedId || "") === String(moduleName || "")
           ? root.moduleWidgets(moduleName) : []
       },
-      _run: function(command) { root.run(command) },
-      _setCenterHoverRevealSuppressed: function(value) {
-        root.centerHoverRevealSuppressed = !!value
-      }
+      _run: function(command) { root.run(command) }
     })
     if (!api) return null
     root.bindPluginBarApi(api)
@@ -733,7 +739,28 @@ Item {
   // stands as written. A widget whose settings change keeps its key
   // (BarModel.layoutWidgets), so that alone leaves the drag be. Later, since
   // the change is still reaching the sections' models.
-  onLayoutWidgetsChanged: if (barDragSource && JSON.stringify(layoutWidgets.sections) !== barDragKeys) Qt.callLater(clearBarDrag)
+  onLayoutWidgetsChanged: {
+    if (barDragSource && JSON.stringify(layoutWidgets.sections) !== barDragKeys) Qt.callLater(clearBarDrag)
+    if (layoutWidgets.added.left || layoutWidgets.added.right) revealAdded.restart()
+  }
+
+  // Wait for the new widget to mount and report its width. Startup, resizes
+  // and pin changes reuse keys and leave the current view alone.
+  Timer {
+    id: revealAdded
+    interval: 150
+    onTriggered: {
+      if (root.barDragSource) return
+      for (var side of ["left", "right"]) {
+        var key = root.layoutWidgets.added[side]
+        var deck = root.deckFor(side)
+        if (!key || !deck || !deck.overflowing || root.isHeld(side)) continue
+        var i = deck.rowIndexOf(key)
+        if (i >= 0 && deck.measured[i] > 0 && !deck.view.shown[i])
+          root.setDelta(side, deck.offsetToReveal(i) - deck.homeOffset, false)
+      }
+    }
+  }
   onWidgetHostsChanged: Qt.callLater(prunePluginBarApis)
 
   Component.onDestruction: {
@@ -805,8 +832,8 @@ Item {
   function centerBoxDropRect(box) {
     if (!box) return null
     try {
-      var point = box.mapToItem(null, 0, 0)
-      return BarModel.centerDropZone({ x: point.x, y: point.y, width: box.width, height: box.height }, box.crossSize, root.vertical)
+      var rect = box.mapToItem(null, 0, 0, box.width, box.height)
+      return BarModel.centerDropZone(rect, root.vertical ? rect.width : rect.height, root.vertical)
     } catch (e) {
       return null
     }
@@ -1105,7 +1132,6 @@ Item {
     // moves and whatever its settings, so a config write builds just the
     // widgets it adds (layoutWidgets).
     layoutConfig = normalizeLayout(config.layout)
-    barConfigSerial++
   }
 
   // Every widget on the bar, each under a key it keeps wherever it moves
@@ -1117,12 +1143,6 @@ Item {
 
   onBarConfigChanged: applyBarConfig()
 
-  function layoutEntries(region) {
-    var serial = barConfigSerial
-    var entries = layoutConfig ? layoutConfig[region] : null
-    return Array.isArray(entries) ? entries : []
-  }
-
   // Tab order for the panels in one bar region, with the three center
   // sections taken as one. Scoped to a single bar surface so tabbing walks the
   // bar the open panel belongs to instead of hopping the panel to another
@@ -1131,12 +1151,11 @@ Item {
     var regions = BarModel.navigationRegions(region)
     var slots = []
     for (var r = 0; r < regions.length; r++) {
-      var entries = layoutEntries(regions[r])
-      for (var i = 0; i < entries.length; i++) {
-        var id = entryId(entries[i])
+      var keys = layoutWidgets.sections[regions[r]] || []
+      for (var i = 0; i < keys.length; i++) {
         for (var j = 0; j < moduleSlots.length; j++) {
           var slot = moduleSlots[j]
-          if (!slot || slot.region !== regions[r] || slot.moduleName !== id) continue
+          if (!slot || slot.widgetKey !== keys[i]) continue
           if (!slot.shown) continue
           if (window && !sameWindow(slotWindow(slot), window)) continue
           var item = slot.activeItem
@@ -1251,6 +1270,8 @@ Item {
   function summonBarWidget(pluginId) {
     var item = findPanelWidget(pluginId)
     if (!item || typeof item.open !== "function") return false
+    summonTimer.stop()
+    pendingSummon = null
     // A widget scrolled off its strip is brought into view first, and its
     // panel opens once the scroll has landed, so it anchors where the widget
     // ends up.
@@ -1382,19 +1403,14 @@ Item {
       if (slot.region === "tray" && !intoTraySection) continue
       if (intoTraySection && slot.hostsTraySection) traySlot = slot
 
-      var slotPoint = { x: slot.x, y: slot.y }
-      try {
-        slotPoint = slot.mapToItem(null, 0, 0)
-      } catch (e) {
-      }
-
+      var rect = slot.mapToItem(null, 0, 0, slot.width, slot.height)
       candidates.push({
         slot: slot,
         region: slot.region,
-        x: slotPoint.x,
-        y: slotPoint.y,
-        width: slot.width,
-        height: slot.height
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height
       })
     }
 
@@ -1409,12 +1425,8 @@ Item {
       var well = pinWells[w]
       if (!well || !well.visible || well.width <= 0) continue
       if (sourceWindow && !root.sameWindow(root.targetWindow(well), sourceWindow)) continue
-      var wellPoint = { x: well.x, y: well.y }
-      try {
-        wellPoint = well.mapToItem(null, 0, 0)
-      } catch (e) {
-      }
-      onBar.push({ slot: well, region: well.region, x: wellPoint.x, y: wellPoint.y, width: well.width, height: well.height })
+      var bounds = well.mapToItem(null, 0, 0, well.width, well.height)
+      onBar.push({ slot: well, region: well.region, x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height })
     }
     var box = sourceWindow ? root.centerBoxFor(sourceWindow) : null
     return zonedDropTarget(BarModel.centerDropTarget(onBar, root.centerBoxDropRect(box), scenePoint, root.vertical, sourceSlot))
@@ -1433,7 +1445,7 @@ Item {
       return { well: slot, region: slot.region, after: !atHead, zone: slot.kind }
     }
     if (slot && slot.widgetKey && isScrollingRegion(slot.region))
-      return { slot: slot, after: target.after, zone: zoneOf(slot.widgetKey) }
+      return { slot: slot, after: target.after, zone: slot.deck ? "" : zoneOf(slot.widgetKey) }
     return target
   }
 
@@ -1446,10 +1458,8 @@ Item {
     if (!shown || !window || !window.contentItem) return null
     try {
       var area = slot.widgetRoom
-      var origin = area.mapToItem(null, shown.x, shown.y)
-      var section = { x: origin.x, y: origin.y, width: shown.width, height: shown.height }
-      var corner = area.mapToItem(null, 0, 0)
-      var tray = { x: corner.x, y: corner.y, width: area.width, height: area.height }
+      var section = area.mapToItem(null, shown.x, shown.y, shown.width, shown.height)
+      var tray = area.mapToItem(null, 0, 0, area.width, area.height)
       var reach = thicknessFor(window.screen)
       return BarModel.sectionDropZone(section, reach, vertical, tray)
     } catch (e) {
@@ -1547,7 +1557,7 @@ Item {
   // zone it is a move, not a return (a pin change).
   function roomFor(drop, source) {
     var room = BarModel.dropRoom(drop, { key: source.widgetKey, region: source.region }, layoutWidgets.sections, drawnKeys(barDragWindow))
-    var own = isScrollingRegion(source.region) ? zoneOf(source.widgetKey) : ""
+    var own = isScrollingRegion(source.region) && !source.deck ? zoneOf(source.widgetKey) : ""
     var zone = ""
     if (isScrollingRegion(room.region)) zone = drop && drop.zone !== undefined ? drop.zone : own
     room.zone = zone
@@ -1559,7 +1569,7 @@ Item {
   // whole room in 120ms.
   // Armed for removal, there is no target: every place gives its room up.
   function fadeDragRoom(seconds) {
-    var duration = Style.duration(120)
+    var duration = root.motion(120)
     var step = duration > 0 ? seconds * 1000 / duration : 1
     var target = barDragRemoveArmed ? "" : dragShareKey(barDragRoom)
     barDragShares = BarModel.fadeShares(barDragShares, target, step)
@@ -1628,7 +1638,7 @@ Item {
   // its place from where it was let go rather than sliding in from the side.
   function settleBarDrag(sourceSlot) {
     var move = dragMove()
-    if (Style.duration(180) === 0) {
+    if (root.motion(180) === 0) {
       landBarDrag(move)
       return
     }
@@ -1663,7 +1673,7 @@ Item {
     property: "barSettleProgress"
     from: 0
     to: 1
-    duration: Style.duration(180)
+    duration: root.motion(180)
     easing.type: Easing.OutCubic
     onFinished: root.finishBarSettle()
   }
@@ -1773,7 +1783,7 @@ Item {
   // Bursts out of the ghost where it was let go, so it runs before
   // clearBarDrag wipes the drag. With motion reduced there is nothing to play.
   function playPoof() {
-    if (Style.duration(620) === 0) return
+    if (root.motion(620) === 0) return
     barPoof = {
       screen: barDragScreen,
       x: barDragScreenX - barDragOffsetX + barDragGhostWidth / 2,
@@ -1792,7 +1802,7 @@ Item {
   // a poof still playing.
   Timer {
     id: poofTimer
-    interval: Style.duration(620)
+    interval: root.motion(620)
     onTriggered: {
       root.barPoof = null
       root.commitBarRemoval()
@@ -1818,7 +1828,9 @@ Item {
       var target = clickTargets[i]
       if (!moduleTargetClickable(target)) continue
 
-      if (Util.itemContainsPoint(target, slot, localX, localY)) {
+      if (typeof Util.itemContainsPoint === "function"
+          ? Util.itemContainsPoint(target, slot, localX, localY)
+          : target.contains(target.mapFromItem(slot, localX, localY))) {
         return target
       }
     }
@@ -2013,7 +2025,7 @@ Item {
   // changes land in quick succession, stranding the bar off screen until the
   // shell restarts. `omarchy-toggle-bar` nudges this after flipping the flag
   // so the probe re-reads it even when the watch has gone quiet.
-  ShellIpc {
+  IpcHandler {
     target: "omarchy.bar"
 
     // Start rather than restart: a probe already in flight was launched by the
@@ -2084,7 +2096,7 @@ Item {
     // before it maps (see BarModel.cutoutPending), so it maps at its floor
     // instead of growing once the windows are laid out. The wait ends once, for
     // good: when the mode settles it, or after two seconds without one.
-    visible: !remapGuard.remapping && (cutoutWaitOver || !cutoutPending)
+    visible: !remapping && (cutoutWaitOver || !cutoutPending)
     // An explicit zone instead of Auto: the reserved area stays the strip's
     // thickness though the window spans its screen.
     exclusionMode: root.barHidden ? ExclusionMode.Ignore : ExclusionMode.Normal
@@ -2102,10 +2114,16 @@ Item {
     readonly property bool dragActive: (root.barDragSource !== null && root.sameWindow(root.barDragWindow, barWindow)) ||
       (root.barMoveActive && root.sameWindow(root.barMoveWindow, barWindow))
 
-    ScreenMoveRemap {
-      id: remapGuard
-      window: barWindow
+    // Older compositors leave a mapped surface at its previous origin on
+    // undock. Keep the remap local: 4.6 no longer exports ScreenMoveRemap.
+    property bool remapping: false
+    Connections {
+      target: barWindow.screen
+      function onXChanged() { settleScreen.restart() }
+      function onYChanged() { settleScreen.restart() }
     }
+    Timer { id: settleScreen; interval: 200; onTriggered: barWindow.remapping = true }
+    Timer { interval: 50; running: barWindow.remapping; onTriggered: barWindow.remapping = false }
 
     // Parked by the whole surface, which spans its screen, so none of it
     // stays on screen: not the strip, however thick a notch floor makes it,
@@ -2221,11 +2239,17 @@ Item {
         // hovered while the pointer is over a widget, where a sibling would lose
         // hover to the section the pointer entered.
         HoverHandler {
+          // Indicator peek is limited to one part of the bar. Idle return
+          // must pause over either strip, even with magnification disabled.
+          onHoveredChanged: root.pointerCount = Math.max(0, root.pointerCount + (hovered ? 1 : -1))
           readonly property bool peeking: hovered && BarModel.peeksAt(point.position, barWindow.peekEdge, root.vertical)
           onPeekingChanged: root.setBarHovered(peeking)
           // Unplugging a monitor destroys its bar without a leave event, which
           // would strand this surface's tally and hold the peek open for good.
-          Component.onDestruction: if (peeking) root.setBarHovered(false)
+          Component.onDestruction: {
+            if (hovered) root.pointerCount = Math.max(0, root.pointerCount - 1)
+            if (peeking) root.setBarHovered(false)
+          }
         }
       }
     }
@@ -2327,12 +2351,23 @@ Item {
 
         WidgetPool { id: horizontalPool }
 
+        readonly property var space: BarModel.barSpace(root.layoutWidgets.sections,
+          horizontalPool.widths, width, 2 * root.carouselGap, root.edgeHintWidth * 6)
+        function planSide(side, room) {
+          return BarModel.sideZones(carousel ? root.layoutWidgets.sections[side] : [],
+            root.layoutWidgets.entries, horizontalPool.widths, room - 2 * root.carouselGap,
+            side === "right", root.edgeHints ? root.edgeHintWidth : 0)
+        }
+        readonly property var leftPlan: planSide("left", space.start)
+        readonly property var rightPlan: planSide("right", width - space.end)
+
         CenterModules {
           id: centerModules
           anchors.fill: parent
           window: barWindow
           pool: horizontalPool
           drawn: !barWindow.centerBesideRight
+          space: horizontalRoot.space
         }
 
         // The stock flat sides, used where the carousel is off.
@@ -2377,8 +2412,9 @@ Item {
 
           ModuleList {
             id: leftPinned
-            keys: horizontalRoot.carousel ? root.zoneKeys("left", "outer") : []
-            indices: root.zoneIndices("left", "outer")
+            keys: horizontalRoot.leftPlan.outer.keys
+            indices: horizontalRoot.leftPlan.outer.indices
+            blockStretch: leftDeck.overflowing
             region: "left"
             zone: "outer"
             fixedEdge: "start"
@@ -2391,26 +2427,25 @@ Item {
 
           ScrollDeck {
             id: leftDeck
-            keys: horizontalRoot.carousel ? root.zoneKeys("left", "") : []
-            indices: root.zoneIndices("left", "")
+            keys: horizontalRoot.leftPlan.strip.keys
+            indices: horizontalRoot.leftPlan.strip.indices
+            released: horizontalRoot.leftPlan.released
             region: "left"
             fixedEdge: "start"
             fromEnd: false
             window: barWindow
             pool: horizontalPool
             anchors.left: leftPinned.keys.length > 0 ? leftPinned.right : leftWell.right
+            anchors.leftMargin: rail
             anchors.verticalCenter: parent.verticalCenter
             // Actual room, with the inner widgets at whatever width they have.
-            budget: Math.max(0, centerModules.contentStart - x - leftInner.width - leftInnerWell.width - root.carouselGap)
-            // Room if the inner stretch widgets shrink to their minimum; this
-            // decides whether the strip must scroll, so they get to shrink first.
-            minBudget: Math.max(0, centerModules.contentStart - x - leftInner.minTotal - root.carouselGap)
+            budget: Math.max(0, centerModules.contentStart - (leftPinned.keys.length > 0 ? leftPinned.x + leftPinned.width : leftWell.x + leftWell.width) - leftInner.width - leftInnerWell.width - root.carouselGap)
           }
 
           ModuleList {
             id: leftInner
-            keys: horizontalRoot.carousel ? root.zoneKeys("left", "inner") : []
-            indices: root.zoneIndices("left", "inner")
+            keys: horizontalRoot.leftPlan.inner.keys
+            indices: horizontalRoot.leftPlan.inner.indices
             region: "left"
             zone: "inner"
             fixedEdge: "start"
@@ -2420,6 +2455,7 @@ Item {
             // them at their configured width until the strip is flat again.
             blockStretch: leftDeck.overflowing
             anchors.left: leftDeck.right
+            anchors.leftMargin: leftDeck.rail
             anchors.verticalCenter: parent.verticalCenter
           }
 
@@ -2429,6 +2465,7 @@ Item {
             kind: "inner"
             list: leftInner
             anchors.left: leftDeck.right
+            anchors.leftMargin: leftDeck.rail
             anchors.verticalCenter: parent.verticalCenter
           }
 
@@ -2444,8 +2481,9 @@ Item {
 
           ModuleList {
             id: rightPinned
-            keys: horizontalRoot.carousel ? root.zoneKeys("right", "outer") : []
-            indices: root.zoneIndices("right", "outer")
+            keys: horizontalRoot.rightPlan.outer.keys
+            indices: horizontalRoot.rightPlan.outer.indices
+            blockStretch: rightDeck.overflowing
             region: "right"
             zone: "outer"
             fixedEdge: "end"
@@ -2458,23 +2496,24 @@ Item {
 
           ScrollDeck {
             id: rightDeck
-            keys: horizontalRoot.carousel ? root.zoneKeys("right", "") : []
-            indices: root.zoneIndices("right", "")
+            keys: horizontalRoot.rightPlan.strip.keys
+            indices: horizontalRoot.rightPlan.strip.indices
+            released: horizontalRoot.rightPlan.released
             region: "right"
             fixedEdge: "end"
             fromEnd: true
             window: barWindow
             pool: horizontalPool
             anchors.right: rightPinned.keys.length > 0 ? rightPinned.left : rightWell.left
+            anchors.rightMargin: rail
             anchors.verticalCenter: parent.verticalCenter
             budget: Math.max(0, (rightPinned.keys.length > 0 ? rightPinned.x : rightWell.x) - centerModules.contentEnd - rightInner.width - rightInnerWell.width - root.carouselGap)
-            minBudget: Math.max(0, (rightPinned.keys.length > 0 ? rightPinned.x : rightWell.x) - centerModules.contentEnd - rightInner.minTotal - root.carouselGap)
           }
 
           ModuleList {
             id: rightInner
-            keys: horizontalRoot.carousel ? root.zoneKeys("right", "inner") : []
-            indices: root.zoneIndices("right", "inner")
+            keys: horizontalRoot.rightPlan.inner.keys
+            indices: horizontalRoot.rightPlan.inner.indices
             region: "right"
             zone: "inner"
             fixedEdge: "end"
@@ -2482,6 +2521,7 @@ Item {
             pool: horizontalPool
             blockStretch: rightDeck.overflowing
             anchors.right: rightDeck.left
+            anchors.rightMargin: rightDeck.rail
             anchors.verticalCenter: parent.verticalCenter
           }
 
@@ -2491,6 +2531,7 @@ Item {
             kind: "inner"
             list: rightInner
             anchors.right: rightDeck.left
+            anchors.rightMargin: rightDeck.rail
             anchors.verticalCenter: parent.verticalCenter
           }
 
@@ -2599,8 +2640,8 @@ Item {
       scale: root.barDragRemoveArmed ? 0.82 : 1
       opacity: root.barDragRemoveArmed ? 0.55 : 1
 
-      Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
-      Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+      Behavior on scale { NumberAnimation { duration: root.motion(140); easing.type: Easing.OutCubic } }
+      Behavior on opacity { NumberAnimation { duration: root.motion(140); easing.type: Easing.OutCubic } }
 
       RoomOutline { opacity: root.transparent ? 0.45 : 0.94 }
 
@@ -2663,7 +2704,7 @@ Item {
         property: "progress"
         from: 0
         to: 1
-        duration: Style.duration(560)
+        duration: root.motion(560)
       }
 
       // The ghost, picking up as the drag left it.
@@ -2803,7 +2844,7 @@ Item {
         opacity: root.barMoveCandidate === modelData ? (root.transparent ? 0.45 : 0.7) : 0
 
         Behavior on opacity {
-          NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+          NumberAnimation { duration: root.motion(140); easing.type: Easing.OutCubic }
         }
       }
     }
@@ -2842,8 +2883,9 @@ Item {
     // Where the center content starts and ends along the bar; the side strips
     // size themselves to the room outside these. With nothing drawn in the
     // middle both are the middle of the bar.
-    readonly property real contentStart: centerSections.contentStart
-    readonly property real contentEnd: centerSections.contentEnd
+    property var space: null
+    readonly property real contentStart: space && !centerSections.implicitWidth ? space.start : centerSections.x + centerSections.contentStart
+    readonly property real contentEnd: space && !centerSections.implicitWidth ? space.end : centerSections.x + centerSections.contentEnd
 
     CenterGestureArea {
       anchors.fill: parent
@@ -2853,7 +2895,9 @@ Item {
 
     CenterSections {
       id: centerSections
-      anchors.fill: parent
+      width: parent.width
+      height: parent.height
+      x: centerRoot.space ? centerRoot.space.shift : 0
       window: centerRoot.window
       pool: centerRoot.pool
       active: centerRoot.drawn
@@ -3207,24 +3251,6 @@ Item {
     // Tell stretch widgets in this list to hold their configured width (a
     // scrolling strip beside them would have them chase its edge).
     property bool blockStretch: false
-    // How much narrower each widget can go, by key, so the strip beside this
-    // list can judge whether it must scroll with this list's stretch widgets
-    // shrunk to their least (minTotal).
-    property var slackByKey: ({})
-    readonly property real slackTotal: {
-      var sum = 0
-      for (var key in slackByKey) sum += slackByKey[key]
-      return sum
-    }
-    readonly property real minTotal: Math.max(0, (root.vertical ? implicitHeight : implicitWidth) - slackTotal)
-    function setSlack(key, value) {
-      var w = Math.max(0, Number(value) || 0)
-      if ((slackByKey[key] || 0) === w) return
-      var next = {}
-      for (var k in slackByKey) next[k] = slackByKey[k]
-      next[key] = w
-      slackByKey = next
-    }
     // Kept between updates, so a row stays the same object for as long as it
     // is shown (BarModel.zoneRows).
     property var rowMemo: ({})
@@ -3269,9 +3295,6 @@ Item {
             pool: moduleListRoot.pool
             window: moduleListRoot.window
             blockStretch: moduleListRoot.blockStretch
-            onSlackChanged: moduleListRoot.setSlack(modelData.key, slack)
-            Component.onCompleted: moduleListRoot.setSlack(modelData.key, slack)
-            Component.onDestruction: moduleListRoot.setSlack(modelData.key, 0)
           }
         }
       }
@@ -3296,10 +3319,10 @@ Item {
     // keep their corner and scrolling reveals the ones nearer the center.
     property bool fromEnd: false
     property real budget: 0
-    // The budget the overflow decision is judged on (inner stretch widgets
-    // at their minimum). Defaults to the actual budget.
-    property real minBudget: -1
-    readonly property real decisionBudget: minBudget >= 0 ? minBudget : budget
+    property int released: 0
+    // Arrow hit targets live outside the clipping rectangle. Never put
+    // an invisible mouse area on top of a real widget.
+    readonly property real rail: overflowing && root.edgeHints ? Math.min(root.edgeHintWidth, Math.floor(budget / 5)) : 0
 
     property var rowMemo: ({})
     readonly property var rows: BarModel.zoneRows(keys, indices, root.sectionSpacers(region, window), rowMemo)
@@ -3315,46 +3338,37 @@ Item {
     }
 
     readonly property bool built: visible && rows.length > 0 && !!pool
-    // Width and least width of every row, by key.
-    property var widthByKey: ({})
-    property var minWidthByKey: ({})
-    readonly property var measured: {
-      var out = []
-      for (var i = 0; i < rows.length; i++) out.push(widthByKey[rows[i].key] || 0)
-      return out
+    // Gather a whole batch of resize events in one pass. The old cache
+    // copied a growing map for every delegate and retained departed keys.
+    property var measured: []
+    onRowsChanged: Qt.callLater(measure)
+    function measure() {
+      var next = []
+      for (var i = 0; i < delegates.count; i++) {
+        var item = delegates.itemAt(i)
+        next.push(item ? item.reportedWidth : 0)
+      }
+      measured = next
     }
     readonly property real total: BarModel.cumulativeWidths(measured)[measured.length] || 0
-    // What the strip needs if every stretch widget shrinks to its minimum.
-    readonly property real minTotal: {
-      var out = []
-      for (var i = 0; i < rows.length; i++) {
-        var least = minWidthByKey[rows[i].key]
-        out.push(least === undefined ? (widthByKey[rows[i].key] || 0) : least)
-      }
-      return BarModel.cumulativeWidths(out)[out.length] || 0
+    readonly property bool overflowing: total > budget
+    onOverflowingChanged: if (!overflowing) Qt.callLater(root.resetFlatStrips)
+    readonly property real viewport: overflowing ? Math.max(0, budget - 2 * rail) : total
+    readonly property real circumference: overflowing ? BarModel.ringLength(total, viewport, root.loopGap, measured) : 0
+    readonly property bool panning: overflowing && (viewport <= root.loopGap || circumference > total + root.loopGap)
+    readonly property real ring: panning ? 0 : circumference
+    function stepFor(pixels) {
+      return BarModel.scrollStep(measured, viewport, ring, targetOffset, pixels)
     }
-    // Whether the strip scrolls at all. A few pixels over the budget still
-    // count as fitting (they eat into the gap), and the decision has
-    // hysteresis so a strip whose widgets breathe around the threshold does
-    // not flip between flat and ring.
-    property bool overflowing: false
-    function decideOverflow() {
-      // Judged on minimum widths: a stretch widget that can shrink to make
-      // room is left to do so on a flat strip. Fitting always wins; the band
-      // only delays turning the ring on, so a strip that momentarily
-      // overflowed while the bar was still measuring itself settles flat.
-      if (overflowing) { if (minTotal <= decisionBudget + 0.5) overflowing = false }
-      else if (minTotal > decisionBudget + root.fitTolerance) overflowing = true
-    }
-    onMinTotalChanged: decideOverflow()
-    onDecisionBudgetChanged: decideOverflow()
-    readonly property real viewport: overflowing ? Math.max(0, budget) : total
-    readonly property real ring: overflowing ? BarModel.ringLength(total, viewport, root.loopGap, measured) : total
     readonly property real homeOffset: BarModel.homeOffset(total, viewport, fromEnd)
     // The bar shares a distance from home; this deck's target is its own
     // home plus that distance, so a moving home (the center breathing) and
     // a different viewport on another monitor both come out right.
-    readonly property real targetOffset: overflowing ? homeOffset + root.deltaOf(region) : 0
+    readonly property real targetOffset: {
+      if (!overflowing) return 0
+      var target = homeOffset + root.deltaOf(region)
+      return panning ? Util.clamp(target, 0, total - viewport) : target
+    }
     property real offset: 0
     property bool easing: true
     property bool hovering: false
@@ -3370,24 +3384,6 @@ Item {
       return count
     }
 
-    function setWidth(key, value) {
-      var w = Math.max(0, Number(value) || 0)
-      if (widthByKey[key] === w) return
-      var next = {}
-      for (var k in widthByKey) next[k] = widthByKey[k]
-      next[key] = w
-      widthByKey = next
-    }
-
-    function setMinWidth(key, value) {
-      var w = Math.max(0, Number(value) || 0)
-      if (minWidthByKey[key] === w) return
-      var next = {}
-      for (var k in minWidthByKey) next[k] = minWidthByKey[k]
-      next[key] = w
-      minWidthByKey = next
-    }
-
     function offsetToReveal(index) {
       return BarModel.offsetToReveal(measured, viewport, ring, offset, index)
     }
@@ -3396,9 +3392,11 @@ Item {
     // of rings draws the same frame. Ease to the equivalent nearest the
     // current offset: a long way home after many loops becomes the short
     // way round, and a change that is exactly whole rings is a silent jump.
-    onTargetOffsetChanged: {
+    onTargetOffsetChanged: syncOffset()
+    onRingChanged: syncOffset()
+    function syncOffset() {
       var target = ring > 0 ? BarModel.nearestHome(offset, targetOffset, ring) : targetOffset
-      if (Math.abs(target - offset) < 0.5) {
+      if (!overflowing || Math.abs(target - offset) < 0.5) {
         easing = false
         offset = target
         easing = true
@@ -3422,13 +3420,6 @@ Item {
     height: implicitHeight
     clip: overflowing
 
-    // Growing eases (flat again, or the center let go of room); shrinking is
-    // immediate, so a center that just grew is never painted over.
-    Behavior on width {
-      enabled: root.scrollAnimationMs > 0 && strip.implicitWidth > strip.width
-      NumberAnimation { duration: root.scrollAnimationMs; easing.type: Easing.OutCubic }
-    }
-
     Component.onCompleted: root.registerDeck(strip)
     Component.onDestruction: root.unregisterDeck(strip)
 
@@ -3443,6 +3434,7 @@ Item {
     }
 
     Repeater {
+      id: delegates
       model: ScriptModel {
         objectProp: "key"
         values: strip.built ? strip.rows : []
@@ -3461,8 +3453,8 @@ Item {
             window: strip.window
             x: strip.view.x[rowIndex] || 0
             anchors.verticalCenter: parent.verticalCenter
-            onImplicitWidthChanged: strip.setWidth(modelData.key, implicitWidth)
-            Component.onCompleted: strip.setWidth(modelData.key, implicitWidth)
+            readonly property real reportedWidth: implicitWidth
+            onReportedWidthChanged: Qt.callLater(strip.measure)
           }
         }
 
@@ -3486,12 +3478,7 @@ Item {
             tiltAngle: strip.view.a[rowIndex] || 0
 
             reportedWidth: implicitWidth
-            onReportedWidthChanged: strip.setWidth(modelData.key, reportedWidth)
-            onMinimumWidthChanged: strip.setMinWidth(modelData.key, minimumWidth)
-            Component.onCompleted: {
-              strip.setWidth(modelData.key, reportedWidth)
-              strip.setMinWidth(modelData.key, minimumWidth)
-            }
+            onReportedWidthChanged: Qt.callLater(strip.measure)
           }
         }
       }
@@ -3560,9 +3547,7 @@ Item {
     z: -1
   }
 
-  // One end of a scrolling strip. The widgets fade under a wash of bar
-  // colour and a chevron breathes, saying there is more this way. Clicking it
-  // scrolls a notch that way; the wheel scrolls too.
+  // The chevron has a dedicated hit target just outside the moving strip.
   component EdgeHint: Item {
     id: hint
 
@@ -3571,27 +3556,18 @@ Item {
     readonly property bool active: root.edgeHints && deck !== null && deck.built && deck.overflowing
     readonly property bool tooltipHovered: false
 
-    visible: active
-    width: root.edgeHintWidth
+    visible: active && width > 0
+    clip: true
+    width: deck ? deck.rail : 0
     height: root.barSize
-    x: deck ? (atEnd ? deck.x + deck.width - width : deck.x) : 0
+    x: deck ? (atEnd ? deck.x + deck.width : deck.x - width) : 0
     y: deck ? deck.y : 0
     z: 20
-
-    Rectangle {
-      anchors.fill: parent
-      visible: !root.transparent
-      gradient: Gradient {
-        orientation: Gradient.Horizontal
-        GradientStop { position: hint.atEnd ? 0.0 : 0.0; color: hint.atEnd ? "transparent" : root.background }
-        GradientStop { position: 1.0; color: hint.atEnd ? root.background : "transparent" }
-      }
-    }
 
     Text {
       id: chevron
       anchors.verticalCenter: parent.verticalCenter
-      x: hint.atEnd ? parent.width - implicitWidth - Style.space(3) : Style.space(3)
+      anchors.horizontalCenter: parent.horizontalCenter
       textFormat: Text.PlainText
       text: hint.atEnd ? "›" : "‹"
       color: Commons.Color.accent
@@ -3606,11 +3582,6 @@ Item {
         NumberAnimation { from: 0.35; to: 1; duration: 900; easing.type: Easing.InOutSine }
         NumberAnimation { from: 1; to: 0.35; duration: 900; easing.type: Easing.InOutSine }
       }
-      SequentialAnimation on anchors.verticalCenterOffset {
-        running: hint.visible
-        loops: Animation.Infinite
-        NumberAnimation { from: 0; to: 0; duration: 1800 }
-      }
     }
 
     MouseArea {
@@ -3621,11 +3592,11 @@ Item {
       onClicked: function(mouse) {
         if (!hint.deck) return
         if (mouse.button === Qt.RightButton) { root.scrollHome(hint.deck.region, true); return }
-        root.scrollBy(hint.deck.region, hint.atEnd ? root.scrollStep : -root.scrollStep)
+        root.scrollBy(hint.deck.region, hint.deck.stepFor(hint.atEnd ? root.scrollStep : -root.scrollStep), hint.deck)
       }
 
       onWheel: function(wheel) {
-        if (hint.deck) root.scrollWheel(hint.deck.region, wheel, hint.deck)
+        wheel.accepted = !!hint.deck && root.scrollWheel(hint.deck.region, wheel, hint.deck)
       }
     }
   }
@@ -3655,6 +3626,26 @@ Item {
     // Key -> its WidgetHost, and the ModuleSlot showing it.
     property var hosts: ({})
     property var slots: ({})
+    // Widgets survive moves between lists. Measure once per event-loop turn
+    // from those stable hosts, never from a list we just emptied. Freeze
+    // the partition during a drag so the pointer keeps its original grab.
+    property var widths: ({})
+    function measure() {
+      if (root.vertical || root.barDragSource) return
+      var next = {}
+      var changed = false
+      for (var key in hosts) {
+        var host = hosts[key]
+        if (!host) continue
+        next[key] = host.widgetWidth
+        if (next[key] !== widths[key]) changed = true
+      }
+      if (changed || Object.keys(next).length !== Object.keys(widths).length) widths = next
+    }
+    Connections {
+      target: root
+      function onBarDragSourceChanged() { Qt.callLater(widgetPool.measure) }
+    }
 
     width: 0
     height: 0
@@ -3682,6 +3673,7 @@ Item {
 
     function addHost(host) {
       hosts[host.key] = host
+      Qt.callLater(widgetPool.measure)
       var slot = slots[host.key] || null
       host.owner = slot
       if (slot) slot.host = host
@@ -3690,6 +3682,7 @@ Item {
     function removeHost(host) {
       if (hosts[host.key] !== host) return
       delete hosts[host.key]
+      Qt.callLater(widgetPool.measure)
       var slot = slots[host.key]
       if (slot) slot.host = null
     }
@@ -3718,6 +3711,8 @@ Item {
     // knows the edge its section grows from before it has a bar.
     property bool placed: false
     readonly property bool dragSource: !!owner && owner.dragSource
+    property bool inTraySection: false
+    readonly property bool underFullscreen: !!owner && !!owner.window && !!owner.window.underFullscreen
     // The edge it grows from, as the slot that last held it says.
     property string fixedEdge: "center"
     readonly property string moduleName: root.entryId(entry)
@@ -3756,6 +3751,7 @@ Item {
       return componentLoader.item
     }
     readonly property real widgetWidth: activeItem && activeItem.visible ? (root.vertical ? root.barSize : activeItem.implicitWidth) : 0
+    onWidgetWidthChanged: if (pool) Qt.callLater(pool.measure)
     readonly property real widgetHeight: activeItem && activeItem.visible ? activeItem.implicitHeight : 0
 
     parent: owner ? owner.widgetHolder : pool
@@ -3779,16 +3775,16 @@ Item {
         return
       }
       fixedEdge = owner.fixedEdge
+      inTraySection = owner.region === "tray"
       placed = true
     }
-    // One no slot takes up again by the time the update is over, as one in
-    // the tray's drawer while the tray is off the bar, is unloaded rather
-    // than left running where nothing shows it, and loaded again when a slot
-    // holds it.
+    // Resizing a display can leave a regular widget without a slot for
+    // several frames. Keep it mounted until its key leaves the pool. Only
+    // the tray drawer may retain entries with no surface to display them.
     Timer {
       id: unplaced
       interval: 0
-      onTriggered: if (!host.owner) host.placed = false
+      onTriggered: if (!host.owner && root.layoutWidgets.sections.tray.indexOf(host.key) !== -1) host.placed = false
     }
     Connections {
       target: host.owner
@@ -3837,6 +3833,8 @@ Item {
     onActiveItemChanged: Qt.callLater(injectProps)
     onModuleSettingsChanged: injectProps()
     onFixedEdgeChanged: injectProps()
+    onInTraySectionChanged: injectProps()
+    onUnderFullscreenChanged: injectProps()
 
     function injectProps() {
       var target = activeItem
@@ -3844,10 +3842,13 @@ Item {
       // Ahead of bar: a widget can start laying itself out the moment it has
       // a bar, as the indicators do by reporting which are already active.
       if ("fixedEdge" in target) target.fixedEdge = fixedEdge
+      if ("inTraySection" in target) target.inTraySection = inTraySection
       if ("bar" in target) target.bar = firstParty
         ? root : root.pluginBarApiFor(pluginApiId, moduleName, registered)
       if ("moduleName" in target) target.moduleName = moduleName
       if ("settings" in target) target.settings = moduleSettings
+      if ("underFullscreen" in target && ((registered && firstParty) || target.acceptsUnderFullscreen === true))
+        target.underFullscreen = underFullscreen
     }
 
     Component {
@@ -3892,26 +3893,6 @@ Item {
     // Held by the list that shows a pinned zone beside a scrolling strip.
     property bool blockStretch: false
     readonly property bool stripScrolling: (deck !== null && deck.overflowing) || blockStretch
-    // The narrowest this widget can go. Stretch widgets publish a minimum
-    // (stretchMinWidth or configuredWidth, in style units); everything else
-    // is as wide as it is. The strip decides whether it must scroll from these,
-    // so a stretcher that can shrink to make room is allowed to.
-    readonly property real minimumWidth: {
-      var item = activeItem
-      if (!item || !item.visible || !entry) return 0
-      // Judge by the saved setting, not the live one: the strip itself turns
-      // stretch off while scrolling, and that must not hide the widget's
-      // ability to shrink once the strip is flat again.
-      var saved = root.entrySettings(entry)
-      var stretches = saved.stretch !== false && (item.stretch === true || typeof item.stretchedWidth === "number")
-      if (!stretches) return implicitWidth
-      var n = Number(item.stretchMinWidth)
-      if (!(isFinite(n) && n > 0)) n = Number(item.configuredWidth)
-      if (!(isFinite(n) && n > 0)) return implicitWidth
-      return Math.min(implicitWidth > 0 ? implicitWidth : Infinity, Style.spaceReal(n))
-    }
-    // How much narrower than it is the widget can go.
-    readonly property real slack: Math.max(0, implicitWidth - minimumWidth)
     readonly property var entry: host ? host.entry : null
     readonly property string moduleName: host ? host.moduleName : ""
     readonly property var activeItem: host ? host.activeItem : null
@@ -4093,7 +4074,7 @@ Item {
         z: 50
 
         Behavior on opacity {
-          NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+          NumberAnimation { duration: root.motion(120); easing.type: Easing.OutCubic }
         }
       }
     }

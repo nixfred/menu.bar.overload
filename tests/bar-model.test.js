@@ -5,6 +5,136 @@ const M = require("../nixfred.menubar-overload/BarModel.js")
 
 const e = (id, extra) => Object.assign({ id }, extra || {})
 
+test("the manifest and running bar report the same version", () => {
+  const fs = require("node:fs")
+  const manifest = require("../nixfred.menubar-overload/manifest.json")
+  const qml = fs.readFileSync(require.resolve("../nixfred.menubar-overload/Bar.qml"), "utf8")
+  assert.equal(qml.match(/property string version: "([^"]+)"/)[1], manifest.version)
+})
+
+test("an overloaded side gives up inner pins without changing the saved layout", () => {
+  const left = Array.from({ length: 8 }, (_, i) =>
+    e("sample", { label: i, zone: i < 2 ? "outer" : i >= 6 ? "inner" : "" }))
+  const saved = structuredClone(left)
+  const { sections, entries } = M.layoutWidgets({ left }, {})
+  const widths = Object.fromEntries(sections.left.map(key => [key, 40]))
+  const plan = room => M.sideZones(sections.left, entries, widths, room, false, 16)
+  assert.deepEqual(plan(160).outer.indices, [0, 1])
+  assert.deepEqual(plan(160).strip.indices, [2, 3, 4, 5, 6, 7])
+  assert.equal(plan(160).released, 2)
+  assert.deepEqual(plan(320).inner.indices, [6, 7])
+  assert.equal(plan(320).released, 0)
+  assert.deepEqual(left, saved)
+})
+
+test("all-pinned layouts keep the outside corners on both sides and recover at exact fit", () => {
+  const keys = Array.from({ length: 125 }, (_, i) => "tray#" + i)
+  const entries = Object.fromEntries(keys.map(k => [k, e("tray", { zone: "outer", pinned: ["bell"] })]))
+  const widths = Object.fromEntries(keys.map(k => [k, 56]))
+  for (const right of [false, true]) {
+    const plan = room => M.sideZones(keys, entries, widths, room, right, 16)
+    const narrow = plan(523)
+    assert.equal(narrow.released, 118)
+    assert.deepEqual(narrow.outer.keys, right ? keys.slice(-7) : keys.slice(0, 7))
+    assert.equal(523 - narrow.outer.keys.length * 56 - 32, 99)
+    assert.deepEqual(plan(70).strip.keys, keys)
+    assert.deepEqual(plan(7000).outer.keys, keys)
+    assert.equal(plan(7000).strip.keys.length, 0)
+  }
+  assert.ok(keys.every(key => entries[key].zone === "outer" && entries[key].pinned[0] === "bell"))
+})
+
+test("zero-width and unloaded widgets cannot force a strip to scroll", () => {
+  const keys = ["none", "bad", "one"]
+  const layout = M.sideZones(keys, { one: e("one", { pinned: true }) },
+    { bad: Infinity, one: 50 }, 50, false, 16)
+  assert.equal(layout.released, 0)
+  assert.deepEqual(layout.outer.keys, ["one"])
+  assert.deepEqual(M.ringView([50], 0, 0, 0, true).on, [false])
+  assert.equal(M.offsetToReveal([50, 0], 40, 0, 7, 1), 7)
+})
+
+test("a fixed clock stays centered, long wings shift and empty centers share spare room", () => {
+  const sides = { left: ["a"], right: ["b"] }
+  const widths = { a: 900, b: 48, clock: 80, wing: 480 }
+  const plan = center => M.barSpace({ ...sides, ...center }, widths, 1000, 16, 96)
+  assert.deepEqual(plan({ center: ["clock"] }), { start: 460, end: 540, shift: 0 })
+  assert.deepEqual(plan({ center: ["clock"], centerBegin: ["wing"] }), { start: 112, end: 672, shift: 132 })
+  assert.deepEqual(plan({}), { start: 916, end: 916, shift: 0 })
+  widths.a = 48
+  widths.b = 900
+  assert.equal(plan({}).start, 84)
+})
+
+test("only new widgets request a reveal, keeping repeated entries mounted through a move", () => {
+  const memo = {}
+  const a = e("spacer", { size: 22 }), b = e("spacer", { size: 30 })
+  const first = M.layoutWidgets({ left: [a, b] }, memo)
+  assert.deepEqual(first.added, {})
+  const next = M.layoutWidgets({ left: [b, a, e("spacer", { size: 40 })] }, memo)
+  assert.deepEqual(next.sections.left.slice(0, 2), first.sections.left.slice().reverse())
+  assert.deepEqual(next.added, { left: next.sections.left[2] })
+  const moved = M.layoutWidgets({ left: [a], right: [b] }, memo)
+  assert.deepEqual(moved.added, {})
+  assert.equal(moved.sections.right[0], first.sections.left[1])
+})
+
+test("every one of 1000 mixed-width entries can be fully revealed", () => {
+  const widths = Array.from({length: 1000}, (_, i) => 10 + (i * 43) % 109)
+  const port = 118
+  const ring = M.ringLength(M.cumulativeWidths(widths).at(-1), port, 14, widths)
+  let offset = -15
+  for (let i = 0; i < widths.length; i++) {
+    offset = M.offsetToReveal(widths, port, ring, offset, i)
+    assert.equal(M.ringView(widths, port, ring, offset, true).shown[i], true, "slot " + i)
+  }
+})
+
+test("wheel steps cannot jump over wide widgets in either direction", () => {
+  const widths = [40, 86, 20, 46, 80, 15, 85], port = 86
+  const ring = M.ringLength(M.cumulativeWidths(widths).at(-1), port, 14, widths)
+  for (const direction of [-1, 1]) {
+    let offset = 0
+    const seen = new Set()
+    for (let i = 0; i < 30; i++) {
+      M.ringView(widths, port, ring, offset, true).shown.forEach((shown, k) => { if (shown) seen.add(k) })
+      const step = M.scrollStep(widths, port, ring, offset, direction * 64)
+      assert.ok(step * direction > 0 && Math.abs(step) <= port / 2)
+      offset += step
+    }
+    assert.equal(seen.size, widths.length)
+  }
+})
+
+test("a single oversized widget pans to each end, with no blank stop", () => {
+  let offset = 0
+  for (const [delta, expected] of [[64, 64], [400, 339], [64, 0], [-64, 339], [-500, 0]]) {
+    offset = M.panOffset(offset, delta, 339)
+    assert.equal(offset, expected)
+    assert.ok(M.ringView([1150], 811, 0, offset, true).on[0])
+  }
+  assert.equal(M.offsetToReveal([60, 60], 80, 0, 0, 1), 40)
+  assert.equal(M.offsetToReveal([60, 60], 80, 0, 40, 0), 0)
+})
+
+test("magnifying a widget keeps the loop gap and the whole anchor visible", () => {
+  const view = M.ringView([40, 40, 40, 40], 114, 174, 120, true, 74, 0.35, 80, 16)
+  const left = view.x[0] + 20 - 20 * view.s[0]
+  const right = view.x[3] + 20 + 20 * view.s[3]
+  assert.ok(Math.abs(left - right - 14) < 1e-6)
+  assert.equal(view.shown[0], true)
+  assert.equal(M.ringView([50, 50], 52, 114, 0, true, 25, 0.5, 80, 16).shown[0], true)
+})
+
+test("a stale drop cannot create a section or change a pin", () => {
+  const config = { bar: { layout: { left: [e("original", { zone: "inner" })] } } }
+  const saved = structuredClone(config)
+  const drop = { from: { region: "left", id: "stale", index: 0 }, to: { region: "tray", index: -1 } }
+  assert.equal(M.moveEntryZoned(config, drop, null, ""), false)
+  assert.deepEqual(config, saved)
+  assert.equal(M.moveEntryZoned({}, drop, null, "outer"), false)
+})
+
 test("cumulativeWidths ignores junk and negative widths", () => {
   assert.deepEqual(M.cumulativeWidths([10, 20, undefined, -5, 5]), [0, 10, 30, 30, 30, 35])
   assert.deepEqual(M.cumulativeWidths(null), [0])

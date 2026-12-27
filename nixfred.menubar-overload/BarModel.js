@@ -94,7 +94,7 @@ function customModulePath(entry, home, configDir) {
 // open-panel mark, or be found again by switchPanelFrom — and fall back to
 // an undrawn one only when nothing is on screen.
 function isDrawnSlot(slot) {
-  return !!slot && slot.visible === true && slot.width > 0 && slot.height > 0
+  return !!slot && slot.visible === true && slot.shown !== false && slot.width > 0 && slot.height > 0
 }
 
 function pickDrawnSlot(slots) {
@@ -377,11 +377,16 @@ function layoutWidgets(layout, memo) {
 
   var next = Object.create(null)
   var bySection = {}
+  var added = {}
+  var live = Object.keys(previous).length > 0
   var entries = Object.create(null)
   for (var r = 0; r < sections.length; r++) bySection[sections[r]] = []
   for (var gone in previous) entries[gone] = previous[gone].entry
   planned.forEach(function(plan) {
-    if (!plan.key) plan.key = plan.id + "#" + (state.serial = (state.serial || 0) + 1)
+    if (!plan.key) {
+      plan.key = plan.id + "#" + (state.serial = (state.serial || 0) + 1)
+      if (live) added[plan.section] = plan.key
+    }
     var kept = previous[plan.key]
     var entry = kept && kept.json === plan.json ? kept.entry : plan.entry
     next[plan.key] = { id: plan.id, json: plan.json, entry: entry, custom: plan.custom, section: plan.section, index: plan.index }
@@ -389,7 +394,7 @@ function layoutWidgets(layout, memo) {
     entries[plan.key] = entry
   })
   state.widgets = next
-  return { sections: bySection, keys: Object.keys(next).sort(), entries: entries }
+  return { sections: bySection, keys: Object.keys(next).sort(), entries: entries, added: added }
 }
 
 // The rows a section's model shows: one per widget, under its key
@@ -490,17 +495,15 @@ function moveEntry(config, move, normalizeEntry) {
   var normalize = entryNormalizer(normalizeEntry)
   if (!isPlainObject(config) || !move || !move.from || !move.to) return false
   if (sections.indexOf(move.from.region) === -1 || sections.indexOf(move.to.region) === -1) return false
-  if (!isPlainObject(config.bar)) config.bar = {}
-  if (!isPlainObject(config.bar.layout)) config.bar.layout = {}
+  if (!isPlainObject(config.bar) || !isPlainObject(config.bar.layout)) return false
   var layout = config.bar.layout
-  if (!Array.isArray(layout[move.from.region])) layout[move.from.region] = []
-  if (!Array.isArray(layout[move.to.region])) layout[move.to.region] = []
-
   var fromEntries = layout[move.from.region]
-  var toEntries = layout[move.to.region]
+  if (!Array.isArray(fromEntries)) return false
   var fromIndex = rawEntryIndex(fromEntries, Number(move.from.index), normalize)
   if (fromIndex < 0 || fromIndex >= fromEntries.length || entryId(normalize(fromEntries[fromIndex])) !== String(move.from.id)) return false
 
+  if (!Array.isArray(layout[move.to.region])) layout[move.to.region] = []
+  var toEntries = layout[move.to.region]
   var toIndex = Number(move.to.index) >= 0 ? rawEntryIndex(toEntries, Number(move.to.index), normalize) : toEntries.length
   if (toIndex < 0) toIndex = toEntries.length
   var sameSection = fromEntries === toEntries
@@ -687,6 +690,84 @@ function fullscreenOn(toplevels, workspaceId) {
 }
 
 // ------------------------------------------------------------- carousel
+
+function span(value) {
+  var n = Number(value)
+  return isFinite(n) && n > 0 ? n : 0
+}
+
+// Plan from the widths of the mounted widgets, independent of the lists
+// currently showing them. A temporary move must never edit a layout entry.
+// Give up pins nearest the strip first, keeping the corners longest.
+function sideZones(keys, entries, widths, room, fromEnd, rail) {
+  var zones = { outer: [], inner: [], strip: [], released: 0 }
+  var fixed = 0, total = 0, widest = 0
+  for (var i = 0; i < keys.length; i++) {
+    var key = keys[i], width = span(widths[key]), kind = pinKind(entries[key])
+    total += width
+    if (kind) {
+      zones[kind].push(i)
+      fixed += width
+    } else {
+      widest = Math.max(widest, width)
+    }
+  }
+  // A flat strip needs no reserved space for navigation. While scrolling,
+  // leave enough for the widest moving widget and both arrow buttons.
+  var available = span(room)
+  if (total > available) {
+    function release(kind, start) {
+      var pins = zones[kind], n = 0
+      while (n < pins.length && fixed + Math.max(rail * 4, widest + rail * 2) > available) {
+        var index = pins[start ? n : pins.length - n - 1]
+        var w = span(widths[keys[index]])
+        fixed -= w
+        widest = Math.max(widest, w)
+        n++
+      }
+      pins.splice(start ? 0 : pins.length - n, n)
+      zones.released += n
+    }
+    release("inner", !fromEnd)
+    release("outer", fromEnd)
+  }
+  var pinned = Object.create(null)
+  zones.outer.concat(zones.inner).forEach(function(index) { pinned[index] = true })
+  for (var j = 0; j < keys.length; j++) if (!pinned[j]) zones.strip.push(j)
+  var names = ["outer", "inner", "strip"]
+  names.forEach(function(name) {
+    var indices = zones[name]
+    zones[name] = { indices: indices, keys: indices.map(function(idx) { return keys[idx] }) }
+  })
+  return zones
+}
+
+// Keep the clock centered whenever possible. Only an empty center lets
+// either side borrow the other side's unused space. The center is fixed:
+// prefer a small shift to losing all space on one side to a long wing.
+function barSpace(sections, widths, width, margin, minimum) {
+  function sum(region) {
+    var keys = sections[region] || [], result = 0
+    for (var i = 0; i < keys.length; i++) result += span(widths[keys[i]])
+    return result
+  }
+  var w = span(width), middle = Math.round(w / 2)
+  var before = sum("centerBegin"), center = sum("center"), after = sum("centerEnd")
+  var left = sum("left"), right = sum("right")
+  var length = before + center + after
+  if (!length) {
+    var split = middle
+    if (left > middle - margin) split = Math.max(middle, Math.min(left + margin, w - right - margin))
+    else if (right > middle - margin) split = Math.min(middle, Math.max(left + margin, w - right - margin))
+    return { start: split, end: split, shift: 0 }
+  }
+  var reserve = Math.max(0, Math.min((w - length) / 2, minimum + margin))
+  var start = Math.min(left + margin, reserve)
+  var end = w - Math.min(right + margin, reserve)
+  var ideal = Math.round((w - center) / 2) - before
+  var actual = length > w ? (w - length) / 2 : Math.max(start, Math.min(end - length, ideal))
+  return { start: actual, end: actual + length, shift: actual - ideal }
+}
 //
 // MenuBar Overload lays each side section out as an endless ring of widgets
 // that scrolls inside a viewport: the room the center section leaves. Widths
@@ -700,8 +781,7 @@ function cumulativeWidths(widths) {
   var list = Array.isArray(widths) ? widths : []
   var cum = [0]
   for (var i = 0; i < list.length; i++) {
-    var w = Number(list[i])
-    cum.push(cum[i] + (isFinite(w) && w > 0 ? w : 0))
+    cum.push(cum[i] + span(list[i]))
   }
   return cum
 }
@@ -745,11 +825,36 @@ function nearestHome(offset, home, ring) {
 function ringLength(total, viewport, loopGap, widths) {
   var list = Array.isArray(widths) ? widths : []
   var widest = 0
-  for (var i = 0; i < list.length; i++) if (Number(list[i]) > widest) widest = Number(list[i])
-  var t = Number(total) || 0
-  var port = Number(viewport) || 0
-  var gap = Number(loopGap) || 0
+  for (var i = 0; i < list.length; i++) widest = Math.max(widest, span(list[i]))
+  var t = span(total), port = span(viewport), gap = span(loopGap)
   return Math.max(t + gap, port + widest + gap)
+}
+
+// One live widget cannot be drawn at both ends. On short strips an
+// artificial seam can fill the entire viewport. Pan to each end instead,
+// wrapping on the next notch. The window never lands in a blank gap.
+function panOffset(current, pixels, limit) {
+  if (limit <= 0) return 0
+  if (pixels > 0 && current >= limit) return 0
+  if (pixels < 0 && current <= 0) return limit
+  return Math.max(0, Math.min(limit, current + pixels))
+}
+
+// A notch must not skip the only position where a nearly viewport-wide
+// widget fits. Stop at its leading edge (trailing edge when going back).
+function scrollStep(widths, viewport, ring, offset, pixels) {
+  var step = Math.min(Math.abs(pixels), Math.max(1, Math.floor(viewport / 2)))
+  var x = -offset
+  for (var i = 0; i < widths.length; i++) {
+    var w = span(widths[i])
+    if (w <= viewport && w + step > viewport) {
+      var distance = pixels > 0 ? x : viewport - x - w
+      if (ring > 0) distance = wrapOffset(distance, ring)
+      if (distance + w > viewport && distance < step) step = distance
+    }
+    x += w
+  }
+  return pixels > 0 ? step : -step
 }
 
 // Everything the strip needs to draw one frame.
@@ -774,10 +879,12 @@ function ringView(widths, viewport, ring, offset, overflowing, focal, magnify, r
   var port = Math.max(0, Number(viewport) || 0)
 
   for (var i = 0; i < n; i++) {
-    var w = Number(list[i]) > 0 ? Number(list[i]) : 0
+    var w = span(list[i])
     var p
     if (!overflowing) {
       p = cum[i]
+    } else if (ring <= 0) {
+      p = cum[i] - offset
     } else {
       p = wrapOffset(cum[i] - offset, ring)
       // Straddling the seam: draw it entering from the left instead.
@@ -786,9 +893,9 @@ function ringView(widths, viewport, ring, offset, overflowing, focal, magnify, r
     view.x.push(p)
     view.s.push(1)
     view.a.push(0)
-    var on = w > 0 && p + w > 0.5 && p < port - 0.5
+    var on = port > 0 && w > 0 && p + w > 0.5 && p < port - 0.5
     view.on.push(on)
-    view.shown.push(w > 0 && p >= -0.5 && p + w <= port + 0.5)
+    view.shown.push(on && p >= -0.5 && p + w <= port + 0.5)
     if (on) visible.push(i)
   }
 
@@ -812,23 +919,28 @@ function ringView(widths, viewport, ring, offset, overflowing, focal, magnify, r
   }
   if (anchor === -1) return view
 
-  // Spread: keep the anchor's center, then pack neighbours outward at their
-  // scaled widths so nothing overlaps.
-  visible.sort(function(p, q) { return view.x[p] - view.x[q] })
-  for (var k = 0; k < visible.length; k++) if (visible[k] === visibleAnchor(visible, view, list, f)) { anchor = k; break }
+  // Spread only by the extra width so the gap where the ring wraps stays
+  // intact. Keep a fully visible anchor inside the viewport while zooming.
   var ai = visible[anchor]
+  visible.sort(function(p, q) { return view.x[p] - view.x[q] })
+  anchor = visible.indexOf(ai)
   var c = view.x[ai] + list[ai] / 2
-  var prev = c
+  if (view.shown[ai]) {
+    var fit = 2 * Math.min(c, port - c) / list[ai]
+    view.s[ai] = Math.max(1, Math.min(view.s[ai], fit))
+  }
+  function extra(i) { return list[i] * (view.s[i] - 1) / 2 }
+  var shift = 0
   for (var r = anchor + 1; r < visible.length; r++) {
     var ir = visible[r], il = visible[r - 1]
-    prev = prev + (list[il] * view.s[il] + list[ir] * view.s[ir]) / 2
-    view.x[ir] = prev - list[ir] / 2
+    shift += extra(il) + extra(ir)
+    view.x[ir] += shift
   }
-  prev = c
+  shift = 0
   for (var l = anchor - 1; l >= 0; l--) {
     var jl = visible[l], jr = visible[l + 1]
-    prev = prev - (list[jr] * view.s[jr] + list[jl] * view.s[jl]) / 2
-    view.x[jl] = prev - list[jl] / 2
+    shift += extra(jr) + extra(jl)
+    view.x[jl] -= shift
   }
   // Repacking can push a widget past an edge; judge visibility on the
   // final, scaled bounds so panel routing and drops see what is drawn.
@@ -842,28 +954,18 @@ function ringView(widths, viewport, ring, offset, overflowing, focal, magnify, r
   return view
 }
 
-function visibleAnchor(visible, view, list, focal) {
-  var bestIdx = visible[0]
-  var bestDist = Infinity
-  for (var v = 0; v < visible.length; v++) {
-    var idx = visible[v]
-    var center = view.x[idx] + list[idx] / 2
-    var d = Math.abs(center - focal)
-    if (d < bestDist) { bestDist = d; bestIdx = idx }
-  }
-  return bestIdx
-}
-
 // The offset that brings entry `index` fully into view with the least
 // travel, used when a hotkey summons a panel whose widget is off the strip.
 function offsetToReveal(widths, viewport, ring, offset, index) {
-  var cum = cumulativeWidths(widths)
-  var w = Number(widths[index]) > 0 ? Number(widths[index]) : 0
-  var port = Math.max(0, Number(viewport) || 0)
   var current = Number(offset) || 0
+  if (!Array.isArray(widths) || !span(widths[index]) || !span(viewport)) return current
+  var cum = cumulativeWidths(widths)
+  var w = span(widths[index])
+  var port = span(viewport)
   // Leading edge flush left, or trailing edge flush right; pick the nearer.
   var left = cum[index]
   var right = cum[index] + w - port
+  if (ring <= 0) return Math.min(Math.max(left, right), Math.max(Math.min(left, right), current))
   var candidates = [left, right]
   var bestTarget = current
   var bestDist = Infinity
@@ -1037,6 +1139,10 @@ function moveEntryZoned(config, move, normalizeEntry, zone) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    sideZones: sideZones,
+    barSpace: barSpace,
+    panOffset: panOffset,
+    scrollStep: scrollStep,
     barSizeFor: barSizeFor,
     nextPeekEdge: nextPeekEdge,
     peeksAt: peeksAt,
